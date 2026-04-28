@@ -6,19 +6,8442 @@
 //
 
 import SwiftUI
+import SwiftData
+import ImageIO
+import UniformTypeIdentifiers
+import Photos
+#if os(iOS)
+import PhotosUI
+import UIKit
+#endif
+#if os(macOS)
+import AppKit
+#endif
+
+#if os(iOS)
+typealias PlatformImage = UIImage
+#else
+typealias PlatformImage = NSImage
+#endif
 
 struct ContentView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
+    @Query private var categories: [CategoryModel]
+    @Query private var appMeta: [AppMeta]
+#if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+#endif
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var currentItem: SidebarItem = .list
+    @State private var showingMenu = false
+    @State private var didStartDefaultSeedLoop = false
+    @State private var lastBackupAt: Date?
+    @State private var lastDedupAt: Date?
+    @State private var lastCategoryDedupAt: Date?
+    @State private var didStartAuditLog = false
+    @State private var didBootstrapAutoBackupState = false
+    @State private var listFilter: CategoryFilter = .all
+    @State private var listMode: ListMode = .standard
+    @State private var viewResetID = UUID()
+
     var body: some View {
-        VStack {
-            Image(systemName: "globe")
-                .imageScale(.large)
-                .foregroundStyle(.tint)
-            Text("Hello, world!")
+        Group {
+#if os(iOS)
+            if horizontalSizeClass == .compact {
+                ZStack(alignment: .leading) {
+                    NavigationStack {
+                        DetailRootView(
+                            item: currentItem,
+                            categories: categories,
+                            columnVisibility: $columnVisibility,
+                            selectedFilter: $listFilter,
+                            listMode: $listMode,
+                            currentItem: $currentItem
+                        )
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        showingMenu = true
+                                    }
+                                } label: {
+                                    Image(systemName: "line.3.horizontal")
+                                }
+                            }
+                        }
+                    }
+
+                    if showingMenu {
+                        GeometryReader { proxy in
+                            HStack(spacing: 0) {
+                                SidebarMenuView(
+                                    onSelect: { item in
+                                        currentItem = item
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            showingMenu = false
+                                        }
+                                    },
+                                    listMode: $listMode
+                                )
+                                .frame(width: min(240, proxy.size.width * 0.68))
+                                .background(.ultraThinMaterial)
+                                .clipShape(RoundedRectangle(cornerRadius: 16))
+                                .shadow(color: .black.opacity(0.12), radius: 12, x: 3, y: 6)
+                                .padding(.leading, 8)
+                                .padding(.top, 6)
+
+                                Spacer()
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                            .background(
+                                Color.black.opacity(0.001)
+                                    .onTapGesture {
+                                        withAnimation(.easeOut(duration: 0.2)) {
+                                            showingMenu = false
+                                        }
+                                    }
+                            )
+                        }
+                        .transition(.move(edge: .leading))
+                    }
+                }
+            } else {
+                NavigationSplitView(columnVisibility: $columnVisibility) {
+                    sidebarList
+                        .navigationTitle("")
+                } detail: {
+                    DetailRootView(
+                        item: currentItem,
+                        categories: categories,
+                        columnVisibility: $columnVisibility,
+                        selectedFilter: $listFilter,
+                        listMode: $listMode,
+                        currentItem: $currentItem
+                    )
+                }
+                .navigationSplitViewStyle(.balanced)
+            }
+#else
+            NavigationSplitView(columnVisibility: $columnVisibility) {
+                sidebarList
+                    .navigationTitle("")
+            } detail: {
+                DetailRootView(
+                    item: currentItem,
+                    categories: categories,
+                    columnVisibility: $columnVisibility,
+                    selectedFilter: $listFilter,
+                    listMode: $listMode,
+                    currentItem: $currentItem
+                )
+            }
+            .navigationSplitViewStyle(.balanced)
+#endif
         }
-        .padding()
+        .id(viewResetID)
+        .onAppear {
+            seedDefaultsIfNeeded()
+            bootstrapAutoBackupStateIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                seedDefaultsIfNeeded()
+                bootstrapAutoBackupStateIfNeeded()
+            }
+            if newPhase == .background || newPhase == .inactive {
+                persistNow("scenePhase")
+                if shouldAutoBackup() {
+                    performAutoBackup()
+                }
+            }
+        }
+        .task {
+            guard !didStartDefaultSeedLoop else { return }
+            didStartDefaultSeedLoop = true
+            while !Task.isCancelled {
+                seedDefaultsIfNeeded()
+                if shouldAutoBackup() {
+                    performAutoBackup()
+                    lastBackupAt = Date()
+                }
+                try? await Task.sleep(for: .seconds(15))
+            }
+        }
+        .task {
+            guard !didStartAuditLog else { return }
+            didStartAuditLog = true
+            auditLog("AppStart", detail: "seed loop started")
+        }
     }
+
+    private var sidebarList: some View {
+        List {
+            Section {
+                sidebarButton(
+                    title: SidebarItem.list.title,
+                    systemImage: SidebarItem.list.systemImage,
+                    isSelected: currentItem == .list && listMode == .standard
+                ) {
+                    listMode = .standard
+                    currentItem = .list
+                }
+                sidebarIndentedButton(
+                    title: ListMode.smallCard.title,
+                    isSelected: currentItem == .list && listMode == .smallCard
+                ) {
+                    listMode = .smallCard
+                    currentItem = .list
+                }
+                sidebarIndentedButton(
+                    title: ListMode.smallList.title,
+                    isSelected: currentItem == .list && listMode == .smallList
+                ) {
+                    listMode = .smallList
+                    currentItem = .list
+                }
+            }
+
+            Section {
+                sidebarButton(
+                    title: SidebarItem.unknownDates.title,
+                    systemImage: SidebarItem.unknownDates.systemImage,
+                    isSelected: currentItem == .unknownDates
+                ) {
+                    currentItem = .unknownDates
+                }
+                sidebarButton(
+                    title: SidebarItem.timeline.title,
+                    systemImage: SidebarItem.timeline.systemImage,
+                    isSelected: currentItem == .timeline
+                ) {
+                    currentItem = .timeline
+                }
+            }
+
+            Divider()
+
+            Section {
+                sidebarButton(
+                    title: SidebarItem.personalSettings.title,
+                    systemImage: SidebarItem.personalSettings.systemImage,
+                    isSelected: currentItem == .personalSettings
+                ) {
+                    currentItem = .personalSettings
+                }
+            }
+
+            Section {
+                sidebarButton(
+                    title: SidebarItem.settings.title,
+                    systemImage: SidebarItem.settings.systemImage,
+                    isSelected: currentItem == .settings
+                ) {
+                    currentItem = .settings
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaPadding(.top, 6)
+    }
+
+    private func sidebarButton(title: String, systemImage: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
+    }
+
+    private func sidebarIndentedButton(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.subheadline)
+            }
+            .padding(.leading, 24)
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+    }
+
+    private func performAutoBackup() {
+        do {
+            try BackupStore.backup(categories: categories, entries: fetchAllEntries(), in: modelContext)
+        } catch {
+            // Auto backup failure is non-blocking.
+        }
+    }
+
+    private func persistNow(_ reason: String) {
+        do {
+            try modelContext.save()
+            auditLog("Save", detail: "reason=\(reason) ok")
+        } catch {
+            auditLog("SaveError", detail: "reason=\(reason) error=\(error.localizedDescription)")
+        }
+    }
+
+    private func shouldAutoBackup() -> Bool {
+        guard didBootstrapAutoBackupState else { return false }
+        guard !categories.isEmpty || entryCount() > 0 else { return false }
+
+        let estimatedBytes = BackupStore.estimatedPayloadBytes(categories: categories, entries: fetchAllEntries())
+        guard estimatedBytes <= BackupStore.automaticBackupSizeLimitBytes else {
+            auditLog("AutoBackupSkipped", detail: "estimatedBytes=\(estimatedBytes)")
+            return false
+        }
+
+        guard let lastBackupAt else { return false }
+        return Date().timeIntervalSince(lastBackupAt) > 300
+    }
+
+    private func bootstrapAutoBackupStateIfNeeded() {
+        guard !didBootstrapAutoBackupState else { return }
+        lastBackupAt = BackupStore.latestBackupDate(in: modelContext) ?? Date()
+        didBootstrapAutoBackupState = true
+    }
+
+    private func seedDefaultsIfNeeded() {
+        resolveAppMetaConflicts()
+        let meta = appMeta.first
+        let defaults = DefaultCategoryFactory.defaultCategories()
+        let defaultsByKey = Dictionary(
+            uniqueKeysWithValues: defaults.compactMap { category in
+                category.defaultKey.map { ($0, category) }
+            }
+        )
+        let defaultKeys = Set(defaultsByKey.keys)
+        let presentKeys = Set(categories.compactMap { $0.defaultKey })
+        if let meta, meta.didSeedDefaults,
+           !categories.isEmpty,
+           defaultKeys.isSubset(of: presentKeys) {
+            for category in categories {
+                if let key = category.defaultKey,
+                   let template = defaultsByKey[key] {
+                    restoreDefaultFieldsIfMissing(category: category, template: template)
+                }
+            }
+            if categories.contains(where: { hasDuplicateFields($0) }) {
+                categories.forEach { sanitizeCategoryFields($0) }
+                persistNow("fieldDedup")
+            }
+            // Avoid automatic repairs that delete models while views are active.
+            // Manual dedupe is provided in Settings when needed.
+            return
+        }
+        if let meta, meta.didSeedDefaults, (categories.isEmpty || !defaultKeys.isSubset(of: presentKeys)) {
+            meta.didSeedDefaults = false
+            persistNow("resetSeedFlag")
+        }
+        if meta == nil {
+            let newMeta = AppMeta(didSeedDefaults: false)
+            modelContext.insert(newMeta)
+        }
+        auditLog("SeedStart", detail: categorySnapshot("before"))
+        restoreDefaultCategoriesIfNeeded(defaultKeys: defaultKeys)
+
+        categories.forEach { category in
+            if category.defaultKey == nil, let key = DefaultCategoryFactory.defaultKey(for: category.name) {
+                category.defaultKey = key
+            }
+            if defaultKeys.contains(category.defaultKey ?? "") {
+                category.isDefault = true
+                if let key = category.defaultKey,
+                   let template = defaultsByKey[key] {
+                    restoreDefaultFieldsIfMissing(category: category, template: template)
+                }
+                if category.displayFieldIDsData.isEmpty {
+                    let names = DefaultCategoryFactory.defaultDisplayFieldNames(for: category.name)
+                    if !names.isEmpty {
+                        let ids = category.orderedFields()
+                            .filter { names.contains($0.name) }
+                            .map { $0.id }
+                        category.setDisplayFieldIDs(ids)
+                    }
+                }
+            }
+            sanitizeCategoryFields(category)
+        }
+
+        for (key, template) in defaultsByKey {
+            let existing = categories.filter { $0.defaultKey == key }
+            if existing.isEmpty {
+                auditLog("SeedInsert", detail: "missing defaultKey=\(key) name=\(template.name)")
+                modelContext.insert(template)
+            }
+        }
+
+        normalizeDefaultCategories(keys: defaultKeys)
+        normalizeCategoryOrderIndicesIfNeeded()
+        auditLog("SeedEnd", detail: categorySnapshot("after"))
+        if let meta = appMeta.first {
+            meta.didSeedDefaults = true
+            meta.lastSeedAt = Date()
+            persistNow("seedDefaults")
+        }
+    }
+
+    private func resolveAppMetaConflicts() {
+        let all = appMeta
+        guard all.count > 1 else { return }
+
+        let sorted = all.sorted { lhs, rhs in
+            if let leftDate = lhs.lastSeedAt, let rightDate = rhs.lastSeedAt, leftDate != rightDate {
+                return leftDate > rightDate
+            }
+            return metaScore(lhs) > metaScore(rhs)
+        }
+
+        guard let keep = sorted.first else { return }
+        keep.id = AppMeta.sharedID
+
+        for meta in all where meta !== keep {
+            if keep.ownerName.isEmpty && !meta.ownerName.isEmpty {
+                keep.ownerName = meta.ownerName
+            }
+            if keep.birthDate == nil && meta.birthDate != nil {
+                keep.birthDate = meta.birthDate
+            }
+            if keep.bloodTypeRaw == BloodType.unknown.rawValue && meta.bloodTypeRaw != BloodType.unknown.rawValue {
+                keep.bloodTypeRaw = meta.bloodTypeRaw
+            }
+            if keep.lastSeedAt == nil, let otherDate = meta.lastSeedAt {
+                keep.lastSeedAt = otherDate
+            }
+            modelContext.delete(meta)
+        }
+        persistNow("dedupeAppMeta")
+    }
+
+    private func metaScore(_ meta: AppMeta) -> Int {
+        var score = 0
+        if !meta.ownerName.isEmpty { score += 2 }
+        if meta.birthDate != nil { score += 2 }
+        if meta.bloodTypeRaw != BloodType.unknown.rawValue { score += 1 }
+        if meta.lastSeedAt != nil { score += 1 }
+        return score
+    }
+
+
+    private func repairDefaultIntegrity() {
+        let defaults = DefaultCategoryFactory.defaultCategories()
+        let templatesByKey = Dictionary(
+            uniqueKeysWithValues: defaults.compactMap { category in
+                category.defaultKey.map { ($0, category) }
+            }
+        )
+        let defaultKeys = Set(templatesByKey.keys)
+        normalizeDefaultCategories(keys: defaultKeys)
+        for (key, template) in templatesByKey {
+            if !categories.contains(where: { $0.defaultKey == key }) {
+                modelContext.insert(template)
+                auditLog("DefaultInsert", detail: "missing defaultKey=\(key) name=\(template.name)")
+            }
+        }
+        for category in categories {
+            sanitizeCategoryFields(category)
+        }
+        normalizeCategoryOrderIndicesIfNeeded()
+    }
+
+    private func normalizeCategoryOrderIndicesIfNeeded() {
+        let ordered = uniqueCategoriesForPicker(categories)
+        guard ordered.allSatisfy({ $0.orderIndex == 0 }) else { return }
+        for (index, category) in ordered.enumerated() {
+            category.orderIndex = index
+        }
+        persistNow("normalizeCategoryOrder")
+    }
+
+    private func ensureEntrySnapshotsForDefaults() {
+        for entry in fetchAllEntries() {
+            guard let category = entry.category, category.isDefault else { continue }
+            if entry.valuesByNameSnapshot().isEmpty {
+                let values = entry.valuesByName(from: category)
+                if !values.isEmpty {
+                    entry.applyValuesByName(values, category: category)
+                } else {
+                    entry.updateCategorySnapshot(category: category)
+                }
+            } else {
+                entry.updateCategorySnapshot(category: category)
+            }
+        }
+    }
+
+    private func needsDefaultRepair() -> Bool {
+        let defaultKeys = Set(DefaultCategoryFactory.defaultCategories().compactMap { $0.defaultKey })
+        let presentKeys = Set(categories.compactMap { $0.defaultKey })
+        if !defaultKeys.isSubset(of: presentKeys) {
+            return true
+        }
+        let grouped = Dictionary(grouping: categories.compactMap { $0.defaultKey }, by: { $0 })
+        if grouped.values.contains(where: { $0.count > 1 }) {
+            return true
+        }
+        return categories.contains(where: { hasDuplicateFields($0) })
+    }
+
+    private func hasDuplicateFields(_ category: CategoryModel) -> Bool {
+        guard let fields = category.fields, !fields.isEmpty else { return false }
+        var seenIDs = Set<UUID>()
+        var seenNames = Set<String>()
+        var seenStandardKeys = Set<String>()
+        for field in fields {
+            if seenIDs.contains(field.id) { return true }
+            seenIDs.insert(field.id)
+            if field.isStandard, let key = field.standardKeyRaw {
+                if seenStandardKeys.contains(key) { return true }
+                seenStandardKeys.insert(key)
+            } else {
+                if seenNames.contains(field.name) { return true }
+                seenNames.insert(field.name)
+            }
+        }
+        return false
+    }
+
+    // Default categories are no longer rebuilt. We only sanitize duplicates to keep IDs stable.
+
+    private func restoreDefaultCategoriesIfNeeded(defaultKeys: Set<String>) {
+        let presentKeys = Set(categories.compactMap { $0.defaultKey })
+        guard !defaultKeys.isSubset(of: presentKeys) else { return }
+        auditLog("RestoreDefaults", detail: "missingKeys=\(defaultKeys.subtracting(presentKeys))")
+        guard let payload = try? BackupStore.loadMostRecent(in: modelContext) else { return }
+
+        var categoryMap: [UUID: CategoryModel] = categories.reduce(into: [:]) { result, category in
+            if result[category.id] == nil {
+                result[category.id] = category
+            } else {
+                auditLog("RestoreDuplicateID", detail: "categoryID=\(category.id) name=\(category.name)")
+            }
+        }
+        for backupCategory in payload.categories where (backupCategory.defaultKey != nil) {
+            guard let key = backupCategory.defaultKey, defaultKeys.contains(key) else { continue }
+            let category: CategoryModel
+            if let existing = categoryMap[backupCategory.id] {
+                category = existing
+                category.name = backupCategory.name
+                category.colorHex = backupCategory.colorHex
+                category.isDefault = backupCategory.isDefault
+                category.defaultKey = backupCategory.defaultKey
+                category.orderIndex = backupCategory.orderIndex
+                category.displayFieldIDsData = backupCategory.displayFieldIDsData
+            } else {
+                category = CategoryModel(
+                    name: backupCategory.name,
+                    colorHex: backupCategory.colorHex,
+                    isDefault: backupCategory.isDefault,
+                    defaultKey: backupCategory.defaultKey,
+                    orderIndex: backupCategory.orderIndex,
+                    fields: [],
+                    displayFieldIDsData: backupCategory.displayFieldIDsData
+                )
+                category.id = backupCategory.id
+                modelContext.insert(category)
+                categoryMap[category.id] = category
+            }
+
+            let restoredFields: [FieldDefinitionModel] = backupCategory.fields.map { backupField in
+                let field = FieldDefinitionModel(
+                    name: backupField.name,
+                    type: FieldType(rawValue: backupField.typeRaw) ?? .text,
+                    customTypeName: backupField.customTypeName,
+                    standardKey: backupField.standardKeyRaw.flatMap { StandardFieldKey(rawValue: $0) },
+                    isStandard: backupField.isStandard,
+                    isRequired: backupField.isRequired,
+                    orderIndex: backupField.orderIndex
+                )
+                field.id = backupField.id
+                field.category = category
+                return field
+            }
+            category.fields = restoredFields
+            sanitizeCategoryFields(category)
+        }
+    }
+
+    private func dedupeEntriesIfNeeded() {
+        if let last = lastDedupAt, Date().timeIntervalSince(last) < 60 {
+            return
+        }
+        lastDedupAt = Date()
+        let entries = fetchAllEntries()
+        guard entries.count > 1 else { return }
+
+        var seen: [String: HistoryEntryModel] = [:]
+        var removed = 0
+
+        for entry in entries {
+            let key = entryFingerprint(entry)
+            if let existing = seen[key] {
+                let keep = pickEntryToKeep(existing, entry)
+                let drop = (keep.id == existing.id) ? entry : existing
+                modelContext.delete(drop)
+                removed += 1
+            } else {
+                seen[key] = entry
+            }
+        }
+
+        if removed > 0 {
+            persistNow("dedupeEntries")
+            auditLog("EntryDedup", detail: "removed=\(removed)")
+        }
+    }
+
+    private func dedupeCategoriesIfNeeded() {
+        if let last = lastCategoryDedupAt, Date().timeIntervalSince(last) < 120 {
+            return
+        }
+        lastCategoryDedupAt = Date()
+
+        let removed = dedupeCategoriesNow(categories: categories, modelContext: modelContext)
+        if removed > 0 {
+            persistNow("dedupeCategories")
+            auditLog("CategoryDedup", detail: "removed=\(removed)")
+        }
+    }
+
+    private func entryFingerprint(_ entry: HistoryEntryModel) -> String {
+        let categoryKey = entry.category?.id.uuidString
+            ?? entry.categoryDefaultKeySnapshot
+            ?? entry.categoryNameSnapshot
+        let valuesSnapshot = entry.customValuesByNameData.base64EncodedString()
+        let photosSnapshot = entry.photosData.base64EncodedString()
+        let parts: [String] = [
+            categoryKey,
+            entry.categoryNameSnapshot,
+            entry.categoryDefaultKeySnapshot ?? "",
+            entry.dateUnknown ? "1" : "0",
+            entry.isOngoing ? "1" : "0",
+            String(entry.startDate.timeIntervalSince1970),
+            String(entry.endDate.timeIntervalSince1970),
+            entry.url,
+            entry.comment,
+            entry.tags,
+            valuesSnapshot,
+            photosSnapshot
+        ]
+        return parts.joined(separator: "|")
+    }
+
+    private func pickEntryToKeep(_ first: HistoryEntryModel, _ second: HistoryEntryModel) -> HistoryEntryModel {
+        let firstScore = entryDataScore(first)
+        let secondScore = entryDataScore(second)
+        if firstScore == secondScore {
+            return first.id.uuidString < second.id.uuidString ? first : second
+        }
+        return firstScore >= secondScore ? first : second
+    }
+
+    private func entryDataScore(_ entry: HistoryEntryModel) -> Int {
+        entry.photosData.count + entry.customValuesByNameData.count + entry.customValuesData.count
+    }
+
+    private func normalizeDefaultCategories(keys: Set<String>) {
+        let grouped = Dictionary(grouping: categories.compactMap { category -> (String, CategoryModel)? in
+            guard let key = category.defaultKey, keys.contains(key) else { return nil }
+            return (key, category)
+        }, by: { $0.0 })
+
+        for (key, pairs) in grouped {
+            let items = pairs.map { $0.1 }
+            guard let keep = items.max(by: { (lhs, rhs) in
+                (lhs.entries?.count ?? 0) < (rhs.entries?.count ?? 0)
+            }) else { continue }
+
+            keep.isDefault = true
+            keep.defaultKey = key
+            sanitizeCategoryFields(keep)
+
+            for item in items where item.id != keep.id {
+                item.isDefault = true
+                item.defaultKey = key
+                // No automatic delete/merge here to avoid invalidating live models.
+            }
+        }
+    }
+
+    private func sanitizeCategoryFields(_ category: CategoryModel) {
+        guard let fields = category.fields, !fields.isEmpty else { return }
+        var seenIDs = Set<UUID>()
+        var seenNames = Set<String>()
+        var seenStandardKeys = Set<String>()
+        var unique: [FieldDefinitionModel] = []
+        for field in fields {
+            if seenIDs.contains(field.id) { continue }
+            if field.isStandard, let key = field.standardKeyRaw {
+                if seenStandardKeys.contains(key) { continue }
+                seenStandardKeys.insert(key)
+            } else if seenNames.contains(field.name) {
+                continue
+            }
+            seenIDs.insert(field.id)
+            seenNames.insert(field.name)
+            unique.append(field)
+        }
+        if unique.count != fields.count {
+            category.fields = unique.sorted { $0.orderIndex < $1.orderIndex }
+            auditLog("FieldDedup", detail: "category=\(category.name) before=\(fields.count) after=\(unique.count)")
+        }
+    }
+
+    private func restoreDefaultFieldsIfMissing(category: CategoryModel, template: CategoryModel) {
+        let templateFields = template.orderedFields()
+        guard !templateFields.isEmpty else { return }
+        var current = category.fields ?? []
+        var seenStandardKeys = Set<String>()
+        var seenNames = Set<String>()
+
+        for field in current {
+            if field.isStandard, let key = field.standardKeyRaw {
+                seenStandardKeys.insert(key)
+            } else {
+                seenNames.insert(field.name)
+            }
+        }
+
+        var appended = 0
+        for field in templateFields {
+            if field.isStandard, let key = field.standardKeyRaw {
+                if seenStandardKeys.contains(key) { continue }
+            } else if seenNames.contains(field.name) {
+                continue
+            }
+            let clone = FieldDefinitionModel(
+                name: field.name,
+                type: field.type,
+                customTypeName: field.customTypeName,
+                standardKey: field.standardKey,
+                isStandard: field.isStandard,
+                isRequired: field.isRequired,
+                orderIndex: current.count
+            )
+            clone.category = category
+            current.append(clone)
+            if field.isStandard, let key = field.standardKeyRaw {
+                seenStandardKeys.insert(key)
+            } else {
+                seenNames.insert(field.name)
+            }
+            appended += 1
+        }
+
+        if appended > 0 {
+            category.fields = current
+            auditLog("FieldRestore", detail: "category=\(category.name) added=\(appended)")
+        }
+    }
+
+    private func categorySnapshot(_ tag: String) -> String {
+        let countsByKey = Dictionary(grouping: categories.compactMap { $0.defaultKey }, by: { $0 })
+            .mapValues { $0.count }
+        let total = categories.count
+        let defaults = categories.filter { $0.isDefault }.count
+        let keySummary = countsByKey.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: ",")
+        return "\(tag) total=\(total) defaults=\(defaults) keys=[\(keySummary)]"
+    }
+
+    private func auditLog(_ event: String, detail: String) {
+        let line = "[\(Date())] \(event) \(detail)"
+        print("MyHistoryAudit: \(line)")
+        AuditLogStore.append(line)
+    }
+
+    private func reattachUnassignedEntries() {
+        let candidates = categories
+        let canonicalByKey: [String: CategoryModel] = Dictionary(
+            uniqueKeysWithValues: Dictionary(grouping: candidates.compactMap { category -> (String, CategoryModel)? in
+                guard let key = category.defaultKey else { return nil }
+                return (key, category)
+            }, by: { $0.0 }).compactMap { key, pairs in
+                let items = pairs.map { $0.1 }
+                let keep = items.max { (lhs, rhs) in
+                    let leftScore = (lhs.isDefault ? 1 : 0, lhs.entries?.count ?? 0)
+                    let rightScore = (rhs.isDefault ? 1 : 0, rhs.entries?.count ?? 0)
+                    return leftScore < rightScore
+                }
+                return keep.map { (key, $0) }
+            }
+        )
+
+        for entry in fetchAllEntries() where entry.category == nil {
+            let snapshotValues = entry.valuesByNameSnapshot()
+            if let key = entry.categoryDefaultKeySnapshot,
+               let canonical = canonicalByKey[key] {
+                entry.category = canonical
+                if !snapshotValues.isEmpty {
+                    entry.applyValuesByName(snapshotValues, category: canonical)
+                } else {
+                    entry.ensureValuesByNameBackfill(for: canonical)
+                }
+                continue
+            }
+
+            if !snapshotValues.isEmpty,
+               !entry.categoryNameSnapshot.isEmpty,
+               let matched = candidates.first(where: { $0.name == entry.categoryNameSnapshot }) {
+                entry.category = matched
+                entry.applyValuesByName(snapshotValues, category: matched)
+            }
+        }
+    }
+
+    private func fetchAllEntries() -> [HistoryEntryModel] {
+        let descriptor = FetchDescriptor<HistoryEntryModel>()
+        return (try? modelContext.fetch(descriptor)) ?? []
+    }
+
+    private func entryCount() -> Int {
+        let descriptor = FetchDescriptor<HistoryEntryModel>()
+        return (try? modelContext.fetchCount(descriptor)) ?? 0
+    }
+
 }
 
 #Preview {
     ContentView()
+        .modelContainer(for: [CategoryModel.self, FieldDefinitionModel.self, HistoryEntryModel.self], inMemory: true)
+}
+
+private enum SidebarItem: String, CaseIterable, Identifiable {
+    case list
+    case unknownDates
+    case timeline
+    case personalSettings
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .list:
+            return "MyHistory一覧"
+        case .unknownDates:
+            return "MyHistory（年月日不明）"
+        case .timeline:
+            return "年表"
+        case .personalSettings:
+            return "個人設定"
+        case .settings:
+            return "システム設定"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .list:
+            return "list.bullet"
+        case .unknownDates:
+            return "calendar"
+        case .timeline:
+            return "chart.xyaxis.line"
+        case .personalSettings:
+            return "person.crop.circle"
+        case .settings:
+            return "gearshape"
+        }
+    }
+}
+
+private enum ListMode: String, CaseIterable, Identifiable {
+    case standard
+    case smallCard
+    case smallList
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .standard:
+            return "MyHistory一覧"
+        case .smallCard:
+            return "小カード"
+        case .smallList:
+            return "リスト"
+        }
+    }
+}
+
+private struct SidebarMenuView: View {
+    var onSelect: (SidebarItem) -> Void
+    var listMode: Binding<ListMode>
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                listMode.wrappedValue = .standard
+                onSelect(.list)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SidebarItem.list.systemImage)
+                        .frame(width: 18)
+                    Text(SidebarItem.list.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    listMode.wrappedValue = .smallCard
+                    onSelect(.list)
+                } label: {
+                    HStack(spacing: 10) {
+                        Spacer().frame(width: 18)
+                        Text(ListMode.smallCard.title)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 10)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    listMode.wrappedValue = .smallList
+                    onSelect(.list)
+                } label: {
+                    HStack(spacing: 10) {
+                        Spacer().frame(width: 18)
+                        Text(ListMode.smallList.title)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.vertical, 4)
+                    .padding(.horizontal, 10)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                onSelect(.unknownDates)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SidebarItem.unknownDates.systemImage)
+                        .frame(width: 18)
+                    Text(SidebarItem.unknownDates.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onSelect(.timeline)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SidebarItem.timeline.systemImage)
+                        .frame(width: 18)
+                    Text(SidebarItem.timeline.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
+
+            Divider()
+
+            Button {
+                onSelect(.personalSettings)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SidebarItem.personalSettings.systemImage)
+                        .frame(width: 18)
+                    Text(SidebarItem.personalSettings.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onSelect(.settings)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SidebarItem.settings.systemImage)
+                        .frame(width: 18)
+                    Text(SidebarItem.settings.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.vertical, 10)
+        .padding(.horizontal, 6)
+    }
+}
+
+private struct DetailRootView: View {
+    var item: SidebarItem
+    var categories: [CategoryModel]
+    @Binding var columnVisibility: NavigationSplitViewVisibility
+    @Binding var selectedFilter: CategoryFilter
+    @Binding var listMode: ListMode
+    @Binding var currentItem: SidebarItem
+    @Query private var appMeta: [AppMeta]
+
+    var body: some View {
+        Group {
+            switch item {
+            case .list:
+                HistoryListView(
+                    categories: categories,
+                    selectedFilter: $selectedFilter,
+                    isUnknownMode: false,
+                    listMode: listMode
+                )
+            case .unknownDates:
+                HistoryListView(
+                    categories: categories,
+                    selectedFilter: $selectedFilter,
+                    isUnknownMode: true,
+                    listMode: listMode
+                )
+            case .timeline:
+                TimelineView(
+                    categories: categories,
+                    birthDate: appMeta.first?.birthDate
+                )
+            case .personalSettings:
+                PersonalSettingsView()
+            case .settings:
+                CategorySettingsView(
+                    categories: categories,
+                    currentItem: $currentItem,
+                    listFilter: $selectedFilter
+                )
+            }
+        }
+    }
+}
+
+private enum CategoryFilter: Hashable {
+    case all
+    case unassigned
+    case unknownDates
+    case category(UUID)
+}
+
+private struct HistoryListView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    var categories: [CategoryModel]
+    @Binding var selectedFilter: CategoryFilter
+    var isUnknownMode: Bool
+    var listMode: ListMode
+
+    @State private var editingEntryID: UUID?
+    @State private var previewEntry: HistoryEntryModel?
+    @State private var addingEntry = false
+    @State private var assigningEntryID: UUID?
+    @State private var assigningCategoryID: UUID?
+    @State private var editingCategoryID: UUID?
+    @State private var isSyncing = true
+    @State private var didStartSyncCheck = false
+    @State private var searchText: String = ""
+    @State private var loadedEntries: [HistoryEntryModel] = []
+    @State private var totalMatchingCount: Int = 0
+    @State private var nextFetchOffset: Int = 0
+    @State private var isLoadingPage = false
+    @State private var isAutoLoadingMore = false
+    @State private var lastAutoLoadAt: Date = .distantPast
+
+    private let pageSize = 30
+
+    private var shouldUseGrid: Bool {
+        if listMode == .smallList {
+            return false
+        }
+        if listMode == .smallCard {
+            return true
+        }
+#if os(macOS)
+        return true
+#else
+        return horizontalSizeClass == .regular
+#endif
+    }
+
+    private var usesOverlayPreview: Bool {
+#if os(macOS)
+        true
+#else
+        horizontalSizeClass == .regular
+#endif
+    }
+
+    private var isCompactLayout: Bool {
+#if os(iOS)
+        horizontalSizeClass == .compact
+#else
+        false
+#endif
+    }
+
+    private var normalizedSearchText: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private var visibleEntries: [HistoryEntryModel] {
+        let keyword = normalizedSearchText
+        guard !keyword.isEmpty else { return loadedEntries }
+        return loadedEntries.filter { matchesSearch($0, keyword: keyword) }
+    }
+
+    private var canLoadMoreEntries: Bool {
+        nextFetchOffset < totalMatchingCount
+    }
+
+    private func resetLoadedEntries() {
+        loadedEntries = []
+        totalMatchingCount = 0
+        nextFetchOffset = 0
+        previewEntry = nil
+        isAutoLoadingMore = false
+    }
+
+    private func reloadEntries() {
+        resetLoadedEntries()
+        loadNextPage()
+    }
+
+    private func triggerAutoLoadMoreIfNeeded(currentEntryID: UUID) {
+        guard canLoadMoreEntries else { return }
+        guard currentEntryID == visibleEntries.last?.id else { return }
+        guard !isAutoLoadingMore else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoLoadAt) > 0.35 else { return }
+
+        lastAutoLoadAt = now
+        isAutoLoadingMore = true
+        loadNextPage()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(250))
+            isAutoLoadingMore = false
+        }
+    }
+
+    private func loadNextPage() {
+        guard !isLoadingPage else { return }
+        isLoadingPage = true
+
+        let offset = nextFetchOffset
+        let page = fetchEntries(offset: offset, limit: pageSize)
+        totalMatchingCount = fetchMatchingEntryCount()
+        nextFetchOffset = min(totalMatchingCount, offset + page.count)
+        loadedEntries.append(contentsOf: page)
+
+        isLoadingPage = false
+    }
+
+    private func fetchEntries(offset: Int, limit: Int) -> [HistoryEntryModel] {
+        var descriptor = FetchDescriptor<HistoryEntryModel>(
+            predicate: entryPredicate(),
+            sortBy: [SortDescriptor(\.startDate, order: .reverse)]
+        )
+        descriptor.fetchOffset = offset
+        descriptor.fetchLimit = limit
+        descriptor.includePendingChanges = true
+        return (try? modelContext.fetch(descriptor)) ?? []
+    }
+
+    private func fetchMatchingEntryCount() -> Int {
+        let descriptor = FetchDescriptor<HistoryEntryModel>(
+            predicate: entryPredicate(),
+            sortBy: [SortDescriptor(\.startDate, order: .reverse)]
+        )
+        return (try? modelContext.fetchCount(descriptor)) ?? 0
+    }
+
+    private func entryPredicate() -> Predicate<HistoryEntryModel>? {
+        switch selectedFilter {
+        case .all:
+            return #Predicate<HistoryEntryModel> { !$0.dateUnknown }
+        case .unassigned:
+            return #Predicate<HistoryEntryModel> { $0.category == nil && !$0.dateUnknown }
+        case .unknownDates:
+            return #Predicate<HistoryEntryModel> { $0.dateUnknown }
+        case .category(let id):
+            return #Predicate<HistoryEntryModel> { $0.category?.id == id && !$0.dateUnknown }
+        }
+    }
+
+    private func fetchEntry(id: UUID) -> HistoryEntryModel? {
+        let descriptor = FetchDescriptor<HistoryEntryModel>(
+            predicate: #Predicate<HistoryEntryModel> { $0.id == id }
+        )
+        return try? modelContext.fetch(descriptor).first
+    }
+
+    private func matchesSearch(_ entry: HistoryEntryModel, keyword: String) -> Bool {
+        if keyword.isEmpty { return true }
+        let category = entry.category
+        var terms: [String] = []
+        terms.append(entry.primaryText(category: category))
+        terms.append(category?.name ?? "")
+        terms.append(entry.tags)
+        terms.append(entry.comment)
+        terms.append(entry.url)
+        terms.append(contentsOf: displayTexts(for: entry, category: category))
+        let haystack = terms.joined(separator: " ").lowercased()
+        return haystack.contains(keyword)
+    }
+
+    var body: some View {
+        let base = ZStack {
+            contentContainer
+            overlayPreview
+        }
+        base
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("My History")
+#if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+#endif
+            .onAppear {
+                reloadEntries()
+            }
+            .onChange(of: selectedFilter) { _, _ in
+                reloadEntries()
+            }
+            .toolbar {
+#if os(iOS)
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    addingEntry = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color(red: 0.05, green: 0.43, blue: 0.99))
+                        .clipShape(Circle())
+                }
+            }
+#else
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    addingEntry = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 32, height: 32)
+                        .background(Color(red: 0.05, green: 0.43, blue: 0.99))
+                        .clipShape(Circle())
+                }
+            }
+            ToolbarItem(placement: .automatic) {
+                Button {
+                    Task { await manualSync() }
+                } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                }
+                .help("同期")
+            }
+#endif
+            }
+            .sheet(isPresented: $addingEntry) {
+                NavigationStack {
+                    NewEntryView(categories: categories)
+                }
+            }
+            .sheet(isPresented: Binding(get: { editingEntryID != nil }, set: { if !$0 { editingEntryID = nil } })) {
+                if let entryID = editingEntryID,
+                   let entry = fetchEntry(id: entryID) {
+                    NavigationStack {
+                        EditEntrySheet(
+                            categories: uniqueCategoriesForPicker(categories),
+                            entry: entry
+                        ) {
+                            editingEntryID = nil
+                        }
+                    }
+                }
+            }
+            .sheet(isPresented: Binding(get: { previewEntry != nil && !usesOverlayPreview }, set: { if !$0 { previewEntry = nil } })) {
+                if let entry = previewEntry {
+                    NavigationStack {
+                        HistoryPreviewView(entry: entry)
+                    }
+                }
+            }
+            .onChange(of: editingEntryID) { _, newValue in
+                if newValue != nil {
+                    editingCategoryID = uniqueCategoriesForPicker(categories).first?.id
+                }
+            }
+            .sheet(isPresented: Binding(get: { assigningEntryID != nil }, set: { if !$0 { assigningEntryID = nil } })) {
+                if let entryID = assigningEntryID {
+                    CategoryAssignSheet(
+                        categories: uniqueCategoriesForPicker(categories),
+                        selectedCategoryID: $assigningCategoryID
+                    ) { selectedID in
+                        assignEntry(entryID: entryID, categoryID: selectedID)
+                        assigningEntryID = nil
+                    }
+                }
+            }
+            .task {
+                guard !didStartSyncCheck else { return }
+                didStartSyncCheck = true
+                await waitForInitialSync()
+                reloadEntries()
+            }
+            .onChange(of: categories.count) { _, _ in
+                Task {
+                    await waitForInitialSync()
+                    reloadEntries()
+                }
+            }
+            .onAppear {
+                if isUnknownMode {
+                    selectedFilter = .unknownDates
+                } else if selectedFilter == .unknownDates {
+                    selectedFilter = .all
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var contentContainer: some View {
+#if os(iOS)
+        if isSyncing {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("同期中…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            contentBody
+        }
+#else
+        contentBody
+#endif
+    }
+
+    @ViewBuilder
+    private var overlayPreview: some View {
+        if usesOverlayPreview,
+           let entry = previewEntry {
+            GeometryReader { proxy in
+                ZStack {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture { previewEntry = nil }
+                    NavigationStack {
+                        HistoryPreviewView(entry: entry)
+                    }
+                    .frame(width: max(480, proxy.size.width * 0.8),
+                           height: max(420, proxy.size.height * 0.9))
+                    .background(previewBackgroundColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 16))
+                    .shadow(color: .black.opacity(0.2), radius: 20, x: 0, y: 10)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private var previewBackgroundColor: Color {
+#if os(macOS)
+        return Color(nsColor: NSColor.windowBackgroundColor)
+#else
+        return Color(uiColor: UIColor.systemBackground)
+#endif
+    }
+
+    @ViewBuilder
+    private var contentBody: some View {
+        if shouldUseGrid {
+            HistoryGridView(
+                categories: uniqueCategoriesForPicker(categories),
+                entries: visibleEntries,
+                selectedFilter: $selectedFilter,
+                isUnknownMode: isUnknownMode,
+                listMode: listMode,
+                isCompact: isCompactLayout,
+                searchText: $searchText,
+                onEdit: { editingEntryID = $0 },
+                onDelete: deleteEntry,
+                onPreview: { previewEntry = $0 },
+                onAssignCategory: startAssignCategory,
+                onRefresh: { await manualSync() },
+                canLoadMore: canLoadMoreEntries,
+                onLoadMore: loadNextPage
+            )
+        } else {
+            VStack(spacing: 8) {
+                HStack {
+                    Spacer()
+                    if isUnknownMode {
+                        Text("MyHistory（年月日不明）")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("カテゴリー", selection: $selectedFilter) {
+                            Text("すべて").tag(CategoryFilter.all)
+                            Text("未分類").tag(CategoryFilter.unassigned)
+                            ForEach(uniqueCategoriesForPicker(categories)) { category in
+                                Text(category.name).tag(CategoryFilter.category(category.id))
+                            }
+                        }
+                        .pickerStyle(.menu)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+
+                TextField("フリーワードで検索", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .disableAutocorrection(true)
+#if os(iOS)
+                    .textInputAutocapitalization(.never)
+#endif
+                    .padding(.horizontal, 16)
+
+                GeometryReader { proxy in
+                    let listCardWidth = max(0, proxy.size.width - 32)
+                    if listMode == .smallList {
+                        List {
+                            ForEach(visibleEntries, id: \.id) { entry in
+                                smallListRow(for: entry)
+                                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                    .onAppear {
+                                        triggerAutoLoadMoreIfNeeded(currentEntryID: entry.id)
+                                    }
+                            }
+                            .onDelete(perform: deleteEntries)
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+#if os(iOS)
+                        .refreshable {
+                            await manualSync()
+                        }
+#endif
+                    } else {
+                        List {
+                            ForEach(visibleEntries, id: \.id) { entry in
+                                let category = entry.category
+                                let photoData = entry.photoDataList()
+                                let categoryName = category?.name ?? "未分類"
+                                let categoryColor = category?.color ?? .gray
+                                if !photoData.isEmpty {
+                                    HistoryEntryCard(
+                                        title: entry.primaryText(category: category),
+                                        dateText: entry.dateRangeText(),
+                                        details: displayTexts(for: entry, category: category),
+                                        photoData: photoData,
+                                        categoryName: categoryName,
+                                        categoryColor: categoryColor,
+                                        onEdit: { editingEntryID = entry.id },
+                                        cardWidth: listCardWidth > 0 ? listCardWidth : nil,
+                                        showOnlyFirstPhoto: true
+                                    )
+                                    .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                                    .listRowBackground(Color.clear)
+                                    .contextMenu {
+                                        Button("編集") { editingEntryID = entry.id }
+                                        if entry.category == nil {
+                                            Button("カテゴリーを選択") { startAssignCategory(entry.id) }
+                                        }
+                                        Button("削除", role: .destructive) { deleteEntry(entry) }
+                                    }
+                                    .onTapGesture {
+                                        previewEntry = entry
+                                    }
+                                    .onAppear {
+                                        triggerAutoLoadMoreIfNeeded(currentEntryID: entry.id)
+                                    }
+                                } else {
+                                    HStack(alignment: .top, spacing: 12) {
+                                        Circle()
+                                            .fill(category?.color ?? .gray)
+                                            .frame(width: 10, height: 10)
+                                            .padding(.top, 6)
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            Text(entry.primaryText(category: category))
+                                                .font(.headline)
+                                            Text(entry.dateRangeText())
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                            Text(categoryName)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Button("編集") {
+                                            editingEntryID = entry.id
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
+                                    .padding(.vertical, 4)
+                                    .onAppear {
+                                        triggerAutoLoadMoreIfNeeded(currentEntryID: entry.id)
+                                    }
+                                }
+                            }
+                            .onDelete(perform: deleteEntries)
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+#if os(iOS)
+                        .refreshable {
+                            await manualSync()
+                        }
+#endif
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func smallListRow(for entry: HistoryEntryModel) -> some View {
+        let category = entry.category
+        let categoryName = category?.name ?? "未分類"
+        let details = displayTexts(for: entry, category: category).joined(separator: " ")
+        HStack(alignment: .top, spacing: 12) {
+            if let data = entry.photoDataList().first {
+#if os(iOS)
+                if let image = cachedUIImage(from: data, maxPixelSize: ImageDecode.editorThumbMaxPixel, kind: "small-list") {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 88, height: 88)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+#else
+                if let image = cachedNSImage(from: data, maxPixelSize: ImageDecode.editorThumbMaxPixel, kind: "small-list") {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: 88, height: 88)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+#endif
+            } else {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.secondary.opacity(0.15))
+                    .frame(width: 88, height: 88)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text(entry.primaryText(category: category))
+                    .font(.headline)
+                Text(entry.dateRangeText())
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                if !details.isEmpty {
+                    Text(details)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                } else {
+                    Text(categoryName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            Button("編集") {
+                editingEntryID = entry.id
+            }
+            .buttonStyle(.bordered)
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("編集") { editingEntryID = entry.id }
+            if entry.category == nil {
+                Button("カテゴリーを選択") { startAssignCategory(entry.id) }
+            }
+            Button("削除", role: .destructive) { deleteEntry(entry) }
+        }
+        .onTapGesture {
+            previewEntry = entry
+        }
+    }
+
+    @MainActor
+    private func waitForInitialSync() async {
+        let deadline = Date().addingTimeInterval(15)
+        while Date() < deadline {
+            if defaultsReady() {
+                isSyncing = false
+                return
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        isSyncing = false
+    }
+
+    private func defaultsReady() -> Bool {
+        let requiredKeys = Set(DefaultCategoryFactory.defaultCategories().compactMap { $0.defaultKey })
+        let presentKeys = Set(categories.compactMap { $0.defaultKey })
+        return requiredKeys.isSubset(of: presentKeys)
+    }
+
+    @MainActor
+    private func manualSync() async {
+        await waitForInitialSync()
+        reloadEntries()
+    }
+
+    private func startAssignCategory(_ entryID: UUID) {
+        assigningEntryID = entryID
+        assigningCategoryID = uniqueCategoriesForPicker(categories).first?.id
+    }
+
+    private func assignEntry(entryID: UUID, categoryID: UUID?) {
+        guard let categoryID,
+              let category = categories.first(where: { $0.id == categoryID }),
+              let entry = fetchEntry(id: entryID) else {
+            return
+        }
+        entry.category = category
+    }
+
+    private func deleteEntries(at offsets: IndexSet) {
+        let idsToDelete = offsets.map { visibleEntries[$0].id }
+        idsToDelete.compactMap(fetchEntry).forEach { modelContext.delete($0) }
+        loadedEntries.removeAll { idsToDelete.contains($0.id) }
+        totalMatchingCount = max(0, totalMatchingCount - idsToDelete.count)
+    }
+
+    private func deleteEntry(_ entry: HistoryEntryModel) {
+        modelContext.delete(entry)
+        loadedEntries.removeAll { $0.id == entry.id }
+        totalMatchingCount = max(0, totalMatchingCount - 1)
+    }
+}
+
+private struct TimelineView: View {
+#if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+#endif
+    @Query private var appMeta: [AppMeta]
+    @Query private var entries: [HistoryEntryModel]
+    var categories: [CategoryModel]
+    var birthDate: Date?
+
+    @State private var selectedCategoryID: UUID? = nil
+    @State private var monthScale: Double = 3
+    private let monthScaleRange = 2.0...20.0
+    private let monthScaleStep = 1.0
+    @State private var previewEntry: HistoryEntryModel?
+    @State private var photoSize: TimelinePhotoSize = .small
+    @State private var addingEntry = false
+    @State private var expandedEntryID: UUID?
+    @State private var editingEntryID: UUID?
+    @State private var timelineAvailableWidth: CGFloat = 0
+    @State private var selectedEntryForPhotos: HistoryEntryModel?
+    @State private var photoPanelAssets: [PHAsset] = []
+    @State private var photoPanelMessage = "カードを選択すると写真を表示します。"
+    @State private var photoPanelSubtitle: String?
+    @State private var photoPermissionAlertMessage = "写真へのアクセスを許可してください。"
+    @State private var showPhotoPermissionAlert = false
+    @State private var isPhotoPanelVisible = true
+    @State private var photoPanelThumbnailSize: PhotoPanelThumbnailSize = .medium
+    @State private var previewPhotoAsset: PHAsset?
+    @State private var visibleEntryCount: Int = 0
+    @State private var isAutoLoadingMore = false
+    @State private var lastAutoLoadAt: Date = .distantPast
+
+    private let labelWidth: CGFloat = 120
+    private let rowSpacing: CGFloat = 12
+
+    private var isCompactLayout: Bool {
+#if os(iOS)
+        horizontalSizeClass == .compact
+#else
+        false
+#endif
+    }
+
+    private var allFilteredEntries: [HistoryEntryModel] {
+        let base = entries.filter { !$0.dateUnknown }
+        if let id = selectedCategoryID {
+            return base.filter { $0.category?.id == id }
+        }
+        return base
+    }
+
+    private var initialEntryLimit: Int {
+        let raw = appMeta.first(where: { $0.id == AppMeta.sharedID })?.initialEntryLimit ?? 20
+        return max(5, min(raw, 200))
+    }
+
+    private var filteredEntries: [HistoryEntryModel] {
+        let sorted = allFilteredEntries.sorted { $0.startDate > $1.startDate }
+        let count = visibleEntryCount > 0 ? visibleEntryCount : initialEntryLimit
+        return Array(sorted.prefix(count))
+    }
+
+    private var canLoadMoreEntries: Bool {
+        filteredEntries.count < allFilteredEntries.count
+    }
+
+    private func resetVisibleEntryCount() {
+        visibleEntryCount = min(initialEntryLimit, allFilteredEntries.count)
+    }
+
+    private func loadMoreEntries() {
+        let current = max(visibleEntryCount, initialEntryLimit)
+        visibleEntryCount = min(allFilteredEntries.count, current + initialEntryLimit)
+    }
+
+    private func triggerAutoLoadMoreIfNeeded() {
+        guard canLoadMoreEntries else { return }
+        guard !isAutoLoadingMore else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoLoadAt) > 0.35 else { return }
+
+        lastAutoLoadAt = now
+        isAutoLoadingMore = true
+        loadMoreEntries()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(250))
+            isAutoLoadingMore = false
+        }
+    }
+
+    private var timelineCategories: [CategoryModel] {
+        uniqueCategoriesForPicker(categories).sorted {
+            if $0.orderIndex == $1.orderIndex {
+                return $0.name < $1.name
+            }
+            return $0.orderIndex < $1.orderIndex
+        }
+    }
+
+    private var visibleCategories: [CategoryModel] {
+        categories
+            .filter { category in
+                filteredEntries.contains { $0.category?.id == category.id }
+            }
+            .sorted {
+                if $0.orderIndex == $1.orderIndex {
+                    return $0.name < $1.name
+                }
+                return $0.orderIndex < $1.orderIndex
+            }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if !isCompactLayout, isPhotoPanelVisible {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    inspectorBackgroundColor
+                        .frame(width: 324)
+                        .frame(maxHeight: .infinity)
+                }
+                .allowsHitTesting(false)
+                .ignoresSafeArea()
+            }
+
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    Picker("カテゴリー", selection: $selectedCategoryID) {
+                        Text("すべて").tag(UUID?.none)
+                        ForEach(timelineCategories) { category in
+                            Text(category.name).tag(UUID?.some(category.id))
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Button {
+                        addingEntry = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(Color(red: 0.05, green: 0.43, blue: 0.99))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    if !isCompactLayout, !isPhotoPanelVisible {
+                        photoPanelVisibilityButton
+                            .padding(.trailing, 12)
+                    }
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, isCompactLayout ? 16 : 0)
+                .padding(.vertical, 6)
+
+                if allFilteredEntries.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "calendar.badge.exclamationmark")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                        Text("表示できるデータがありません。")
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    timelineContent
+                }
+            }
+
+            if let asset = previewPhotoAsset {
+                PhotoPreviewOverlay(asset: asset) {
+                    previewPhotoAsset = nil
+                }
+                .zIndex(1000)
+            }
+        }
+        .safeAreaPadding(.top, 6)
+        .onAppear {
+            resetVisibleEntryCount()
+        }
+        .onChange(of: selectedCategoryID) { _, _ in
+            resetVisibleEntryCount()
+        }
+        .onChange(of: appMeta.first(where: { $0.id == AppMeta.sharedID })?.initialEntryLimit ?? 20) { _, _ in
+            resetVisibleEntryCount()
+        }
+#if os(iOS)
+        .overlay(alignment: .topTrailing) {
+            if !isCompactLayout {
+                photoPanelVisibilityButton
+                    .padding(.top, 8)
+                    .padding(.trailing, 8)
+            }
+        }
+#endif
+        .navigationTitle("年表")
+#if os(macOS)
+        .toolbar {
+            if !isCompactLayout {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            isPhotoPanelVisible.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                    }
+                    .help(isPhotoPanelVisible ? "写真パネルを非表示" : "写真パネルを表示")
+                }
+            }
+        }
+#endif
+        .sheet(isPresented: $addingEntry) {
+            NavigationStack {
+                NewEntryView(categories: categories)
+            }
+        }
+        .sheet(isPresented: Binding(get: { editingEntryID != nil }, set: { if !$0 { editingEntryID = nil } })) {
+            if let entryID = editingEntryID,
+               let entry = entries.first(where: { $0.id == entryID }) {
+                NavigationStack {
+                    EditEntrySheet(
+                        categories: uniqueCategoriesForPicker(categories),
+                        entry: entry
+                    ) {
+                        editingEntryID = nil
+                    }
+                }
+            }
+        }
+        .sheet(item: $previewEntry) { entry in
+            HistoryPreviewView(entry: entry)
+        }
+        .alert("写真へのアクセスが必要です", isPresented: $showPhotoPermissionAlert) {
+#if os(iOS)
+            Button("設定を開く") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+#endif
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(photoPermissionAlertMessage)
+        }
+    }
+
+    private var photoPanelVisibilityButton: some View {
+        Button {
+            withAnimation(.easeOut(duration: 0.2)) {
+                isPhotoPanelVisible.toggle()
+            }
+        } label: {
+            Image(systemName: "sidebar.right")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isPhotoPanelVisible ? .primary : .secondary)
+                .frame(width: 30, height: 30)
+                .background(Color.white)
+                .clipShape(Circle())
+                .shadow(color: .black.opacity(0.08), radius: 8, x: 0, y: 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isPhotoPanelVisible ? "写真パネルを非表示" : "写真パネルを表示")
+    }
+
+    private var photoPanelHeaderControls: some View {
+        VStack(spacing: 0) {
+            photoPanelSizeSelector
+                .padding(.horizontal, 12)
+                .padding(.top, 0)
+                .padding(.bottom, 4)
+        }
+        .frame(width: 320, alignment: .top)
+        .background(inspectorBackgroundColor)
+    }
+
+    private var photoPanelSizeSelector: some View {
+        HStack(spacing: 0) {
+            ForEach(PhotoPanelThumbnailSize.allCases) { size in
+                Button {
+                    photoPanelThumbnailSize = size
+                } label: {
+                    Text(size.title)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(photoPanelThumbnailSize == size ? .white : .primary)
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .background {
+                            if photoPanelThumbnailSize == size {
+                                Capsule().fill(Color(red: 0.21, green: 0.60, blue: 0.98))
+                            }
+                        }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(2)
+        .background(Color.white)
+        .clipShape(Capsule())
+        .shadow(color: .black.opacity(0.05), radius: 4, x: 0, y: 2)
+        .accessibilityLabel("写真サイズ")
+    }
+
+    @ViewBuilder
+    private var timelineContent: some View {
+        if isCompactLayout {
+            verticalTimeline
+        } else {
+            HStack(alignment: .top, spacing: 0) {
+                verticalTimeline
+                    .frame(maxWidth: .infinity)
+                    .layoutPriority(1)
+                if isPhotoPanelVisible {
+                    Rectangle()
+                        .fill(inspectorBackgroundColor)
+                        .frame(width: 4)
+                    VStack(spacing: 0) {
+                        photoPanelHeaderControls
+                        timelinePhotoPanel
+                    }
+                    .frame(width: 320)
+                    .background(inspectorBackgroundColor)
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
+            }
+        }
+    }
+
+    private var verticalTimeline: some View {
+        let content = LazyVStack(alignment: .leading, spacing: 24) {
+            ForEach(sortedYears, id: \.self) { year in
+                let items = entriesForYear(year)
+                if !items.isEmpty {
+                    yearSection(year: year, entries: items)
+                }
+            }
+            if canLoadMoreEntries {
+                HStack {
+                    Spacer(minLength: 0)
+                    ProgressView()
+                    Spacer(minLength: 0)
+                }
+                .padding(.top, 8)
+                .onAppear {
+                    triggerAutoLoadMoreIfNeeded()
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 24)
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        timelineAvailableWidth = proxy.size.width
+                    }
+                    .onChange(of: proxy.size.width) { _, newValue in
+                        timelineAvailableWidth = newValue
+                    }
+            }
+        )
+
+        return Group {
+            if isCompactLayout {
+                ScrollView([.vertical, .horizontal]) {
+                    content
+                        .frame(minWidth: 900, alignment: .leading)
+                }
+                .clipped()
+            } else {
+                ScrollView {
+                    content
+                }
+                .clipped()
+            }
+        }
+    }
+
+    private func requestPhotoAuthorization(_ completion: @escaping (PHAuthorizationStatus) -> Void) {
+#if os(iOS)
+        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if status == .notDetermined {
+            PHPhotoLibrary.requestAuthorization(for: .readWrite) { newStatus in
+                DispatchQueue.main.async {
+                    completion(newStatus)
+                }
+            }
+        } else {
+            completion(status)
+        }
+#else
+        let status = PHPhotoLibrary.authorizationStatus()
+        if status == .notDetermined {
+            PHPhotoLibrary.requestAuthorization { newStatus in
+                DispatchQueue.main.async {
+                    completion(newStatus)
+                }
+            }
+        } else {
+            completion(status)
+        }
+#endif
+    }
+
+    private func loadTimelinePhotos(for entry: HistoryEntryModel) {
+        photoPanelAssets = []
+        photoPanelSubtitle = nil
+        photoPanelMessage = "写真を検索中..."
+        requestPhotoAuthorization { status in
+#if os(iOS)
+            let authorized = status == .authorized || status == .limited
+#else
+            let authorized = status == .authorized
+#endif
+            guard authorized else {
+                photoPanelMessage = "写真へのアクセスを許可してください。"
+                photoPermissionAlertMessage = status == .restricted
+                    ? "このデバイスの制限により写真へアクセスできません。"
+                    : "写真ライブラリへのアクセスが拒否されています。設定で許可してください。"
+                showPhotoPermissionAlert = true
+                return
+            }
+            let result = fetchPhotoAssets(for: entry.startDate)
+            photoPanelAssets = result.assets
+            photoPanelSubtitle = result.subtitle
+            photoPanelMessage = result.assets.isEmpty ? "該当する写真がありません。" : ""
+        }
+    }
+
+    private func fetchPhotoAssets(for date: Date) -> (assets: [PHAsset], subtitle: String?) {
+        let calendar = Calendar.current
+        let startOfDay = calendar.startOfDay(for: date)
+        let endOfDay = calendar.date(byAdding: .day, value: 1, to: startOfDay) ?? startOfDay
+
+        let dayAssets = fetchAssets(from: startOfDay, to: endOfDay)
+        if !dayAssets.isEmpty {
+            let formatter = DateFormatter()
+            formatter.dateStyle = .medium
+            return (dayAssets, "同日: \(formatter.string(from: date))")
+        }
+
+        let monthStart = calendar.date(from: calendar.dateComponents([.year, .month], from: date)) ?? startOfDay
+        let monthEnd = calendar.date(byAdding: .month, value: 1, to: monthStart) ?? endOfDay
+        let monthAssets = fetchAssets(from: monthStart, to: monthEnd)
+        if !monthAssets.isEmpty {
+            let formatter = DateFormatter()
+            formatter.dateFormat = "yyyy年M月"
+            return (monthAssets, "同月: \(formatter.string(from: date))")
+        }
+        return ([], nil)
+    }
+
+    private func fetchAssets(from startDate: Date, to endDate: Date) -> [PHAsset] {
+        let options = PHFetchOptions()
+        options.predicate = NSPredicate(
+            format: "creationDate >= %@ AND creationDate < %@",
+            startDate as NSDate,
+            endDate as NSDate
+        )
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        let results = PHAsset.fetchAssets(with: .image, options: options)
+        var assets: [PHAsset] = []
+        assets.reserveCapacity(results.count)
+        results.enumerateObjects { asset, _, _ in
+            assets.append(asset)
+        }
+        return assets
+    }
+
+    @ViewBuilder
+    private var timelinePhotoPanel: some View {
+        let spacing: CGFloat = 2
+        let columnsCount = photoPanelThumbnailSize.columnsCount
+        let panelLeadingPadding: CGFloat = 12
+        let panelTrailingPadding: CGFloat = 0
+        let innerWidth: CGFloat = max(0, 320 - (panelLeadingPadding + panelTrailingPadding))
+        let gapsWidth = spacing * CGFloat(max(0, columnsCount - 1))
+        let availableThumbWidth = max(0, innerWidth - gapsWidth)
+        let rawThumbSide = availableThumbWidth / CGFloat(max(1, columnsCount))
+        let thumbSide = max(CGFloat(24), floor(rawThumbSide))
+        let columns = Array(repeating: GridItem(.fixed(thumbSide), spacing: spacing), count: columnsCount)
+
+        VStack(alignment: .leading, spacing: 8) {
+            if let entry = selectedEntryForPhotos {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(entry.primaryText(category: entry.category))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if let subtitle = photoPanelSubtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                if photoPanelAssets.isEmpty {
+                    Text(photoPanelMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: spacing) {
+                            ForEach(photoPanelAssets, id: \.localIdentifier) { asset in
+                                TimelinePhotoAssetThumbnail(asset: asset, size: thumbSide)
+                                    .onTapGesture {
+                                        previewPhotoAsset = asset
+                                    }
+                            }
+                        }
+                    }
+                    .scrollContentBackground(.hidden)
+                    .background(inspectorBackgroundColor)
+                }
+            } else {
+                Text(photoPanelMessage)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.leading, panelLeadingPadding)
+        .padding(.trailing, panelTrailingPadding)
+        .padding(.top, 4)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(inspectorBackgroundColor)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(inspectorBackgroundColor)
+                .frame(width: 1)
+        }
+    }
+
+    private enum PhotoPanelThumbnailSize: String, CaseIterable, Identifiable {
+        case small
+        case medium
+        case large
+
+        var id: String { rawValue }
+
+        var title: String {
+            switch self {
+            case .small:
+                return "小"
+            case .medium:
+                return "中"
+            case .large:
+                return "大"
+            }
+        }
+
+        var sideLength: CGFloat {
+            switch self {
+            case .small:
+                return 92
+            case .medium:
+                return 160
+            case .large:
+                return 220
+            }
+        }
+
+        var columnsCount: Int {
+            switch self {
+            case .large:
+                return 1
+            case .medium:
+                return 2
+            case .small:
+                return 4
+            }
+        }
+    }
+
+    private var inspectorBackgroundColor: Color {
+        Color(red: 0.82, green: 0.82, blue: 0.82)
+    }
+
+    private struct PhotoPreviewOverlay: View {
+        let asset: PHAsset
+        let onDismiss: () -> Void
+
+        @State private var image: PlatformImage?
+        @State private var metadata: PhotoMetadata?
+
+        private var isLandscape: Bool {
+            let width = metadata?.pixelWidth ?? asset.pixelWidth
+            let height = metadata?.pixelHeight ?? asset.pixelHeight
+            return width > height
+        }
+
+        var body: some View {
+            GeometryReader { proxy in
+                let maxWidth = proxy.size.width
+                let maxHeight = proxy.size.height
+                let contentWidth = min(maxWidth * 0.92, isLandscape ? 1200 : 900)
+                let contentHeight = min(maxHeight * 0.92, 1000)
+
+                ZStack {
+                    Color.black.opacity(0.35)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            onDismiss()
+                        }
+
+                    VStack(spacing: 0) {
+                        Group {
+                            if let image {
+#if os(iOS)
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+#else
+                                Image(nsImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+#endif
+                            } else {
+                                ProgressView()
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.horizontal, 10)
+                        .padding(.top, 10)
+                        .padding(.bottom, 6)
+
+                        photoInfoSection
+                    }
+                    .frame(width: contentWidth, height: contentHeight)
+                    .background(Color.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 18))
+                    .shadow(color: .black.opacity(0.25), radius: 24, x: 0, y: 10)
+                    .contentShape(Rectangle())
+                    .onTapGesture { }
+                }
+                .task {
+                    await loadImageAndMetadata()
+                }
+            }
+        }
+
+        private var photoInfoSection: some View {
+            VStack(alignment: .leading, spacing: 8) {
+                if let metadata {
+                    PhotoInfoGrid(metadata: metadata)
+                } else {
+                    Text("情報を読み込み中...")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.black.opacity(0.05))
+        }
+
+        @MainActor
+        private func loadImageAndMetadata() async {
+            if image == nil {
+                let options = PHImageRequestOptions()
+                options.isNetworkAccessAllowed = true
+                options.deliveryMode = .highQualityFormat
+                options.resizeMode = .none
+
+                PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: PHImageManagerMaximumSize,
+                    contentMode: .aspectFit,
+                    options: options
+                ) { result, _ in
+                    if let result {
+                        image = result
+                    }
+                }
+            }
+
+            if metadata == nil {
+                metadata = await loadMetadata(for: asset)
+            }
+        }
+
+        private struct PhotoInfoGrid: View {
+            let metadata: PhotoMetadata
+
+            var body: some View {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let filename = metadata.filename {
+                        Text(filename)
+                            .font(.headline)
+                            .lineLimit(1)
+                    }
+
+                    if let capturedAt = metadata.capturedAt {
+                        Text(Self.dateTimeText(capturedAt))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let cameraModel = metadata.cameraModel {
+                            PhotoInfoRow(title: "カメラ", value: cameraModel)
+                        }
+                        if let dimensions = metadata.dimensionsText {
+                            PhotoInfoRow(title: "サイズ", value: dimensions)
+                        }
+                        if let fNumber = metadata.fNumberText {
+                            PhotoInfoRow(title: "絞り", value: fNumber)
+                        }
+                        if let exposureTime = metadata.exposureTimeText {
+                            PhotoInfoRow(title: "シャッター", value: exposureTime)
+                        }
+                        if let iso = metadata.isoText {
+                            PhotoInfoRow(title: "ISO", value: iso)
+                        }
+                        if let focalLength = metadata.focalLengthText {
+                            PhotoInfoRow(title: "焦点距離", value: focalLength)
+                        }
+                        if let lensModel = metadata.lensModel {
+                            PhotoInfoRow(title: "レンズ", value: lensModel)
+                        }
+                    }
+                }
+            }
+
+            private static func dateTimeText(_ date: Date) -> String {
+                let formatter = DateFormatter()
+                formatter.locale = Locale(identifier: "ja_JP")
+                formatter.dateFormat = "yyyy年M月d日  HH:mm:ss"
+                return formatter.string(from: date)
+            }
+        }
+
+        private struct PhotoInfoRow: View {
+            let title: String
+            let value: String
+
+            var body: some View {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(width: 64, alignment: .leading)
+                    Text(value)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+
+        private struct PhotoMetadata {
+            var filename: String?
+            var capturedAt: Date?
+            var pixelWidth: Int?
+            var pixelHeight: Int?
+            var cameraModel: String?
+            var lensModel: String?
+            var fNumber: Double?
+            var exposureTime: Double?
+            var iso: Int?
+            var focalLength: Double?
+
+            var dimensionsText: String? {
+                guard let pixelWidth, let pixelHeight else { return nil }
+                return "\(pixelWidth) × \(pixelHeight)"
+            }
+
+            var fNumberText: String? {
+                guard let fNumber else { return nil }
+                return "ƒ\(Self.trimmedNumber(fNumber))"
+            }
+
+            var exposureTimeText: String? {
+                guard let exposureTime else { return nil }
+                if exposureTime >= 1 {
+                    return "\(Self.trimmedNumber(exposureTime)) s"
+                }
+                let denom = Int(round(1.0 / max(exposureTime, 0.000_001)))
+                return "1/\(denom) s"
+            }
+
+            var isoText: String? {
+                guard let iso else { return nil }
+                return "\(iso)"
+            }
+
+            var focalLengthText: String? {
+                guard let focalLength else { return nil }
+                return "\(Self.trimmedNumber(focalLength)) mm"
+            }
+
+            private static func trimmedNumber(_ value: Double) -> String {
+                let formatter = NumberFormatter()
+                formatter.minimumFractionDigits = 0
+                formatter.maximumFractionDigits = 2
+                return formatter.string(from: NSNumber(value: value)) ?? "\(value)"
+            }
+        }
+
+        private func loadMetadata(for asset: PHAsset) async -> PhotoMetadata {
+            var metadata = PhotoMetadata()
+            metadata.capturedAt = asset.creationDate
+            metadata.pixelWidth = asset.pixelWidth
+            metadata.pixelHeight = asset.pixelHeight
+
+            let resources = PHAssetResource.assetResources(for: asset)
+            metadata.filename = resources.first?.originalFilename
+
+            let data = await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+                let options = PHImageRequestOptions()
+                options.isNetworkAccessAllowed = true
+                options.deliveryMode = .highQualityFormat
+                options.resizeMode = .none
+
+                PHImageManager.default().requestImageDataAndOrientation(for: asset, options: options) { data, _, _, _ in
+                    continuation.resume(returning: data)
+                }
+            }
+
+            guard let data,
+                  let source = CGImageSourceCreateWithData(data as CFData, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            else {
+                return metadata
+            }
+
+            if let tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                metadata.cameraModel = tiff[kCGImagePropertyTIFFModel] as? String
+            }
+
+            if let exif = properties[kCGImagePropertyExifDictionary] as? [CFString: Any] {
+                metadata.lensModel = exif[kCGImagePropertyExifLensModel] as? String
+                metadata.fNumber = exif[kCGImagePropertyExifFNumber] as? Double
+                metadata.exposureTime = exif[kCGImagePropertyExifExposureTime] as? Double
+                if let isoValues = exif[kCGImagePropertyExifISOSpeedRatings] as? [Int] {
+                    metadata.iso = isoValues.first
+                } else if let isoValues = exif[kCGImagePropertyExifISOSpeedRatings] as? [Double] {
+                    metadata.iso = isoValues.first.map { Int($0) }
+                }
+                metadata.focalLength = exif[kCGImagePropertyExifFocalLength] as? Double
+            }
+
+            return metadata
+        }
+    }
+
+    private struct TimelinePhotoAssetThumbnail: View {
+        let asset: PHAsset
+        let size: CGFloat
+
+        var body: some View {
+            TimelinePhotoAssetImage(asset: asset, size: size)
+                .frame(width: size, height: size)
+                .clipped()
+        }
+    }
+
+    private struct TimelinePhotoAssetImage: View {
+        let asset: PHAsset
+        let size: CGFloat
+        @State private var image: PlatformImage?
+        @Environment(\.displayScale) private var displayScale
+
+        var body: some View {
+            Group {
+                if let image {
+#if os(iOS)
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+#else
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+#endif
+                } else {
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.secondary.opacity(0.2))
+                        .overlay(
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        )
+                }
+            }
+            .onAppear {
+                guard image == nil else { return }
+                let options = PHImageRequestOptions()
+                options.isNetworkAccessAllowed = true
+                options.deliveryMode = .highQualityFormat
+                options.resizeMode = .fast
+                let targetSize = CGSize(width: size * displayScale, height: size * displayScale)
+                PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: targetSize,
+                    contentMode: .aspectFill,
+                    options: options
+                ) { result, _ in
+                    if let result {
+                        image = result
+                    }
+                }
+            }
+        }
+    }
+
+    private var sortedYears: [Int] {
+        let years = Set(filteredEntries.map { entryYear($0.startDate) })
+        return years.sorted(by: >)
+    }
+
+    private func entriesForYear(_ year: Int) -> [HistoryEntryModel] {
+        filteredEntries
+            .filter { entryYear($0.startDate) == year }
+            .sorted { $0.startDate > $1.startDate }
+    }
+
+    private func isWorldEvent(_ entry: HistoryEntryModel) -> Bool {
+        entry.category?.defaultKey == "worldEvents"
+    }
+
+    private func entryYear(_ date: Date) -> Int {
+        Calendar.current.component(.year, from: date)
+    }
+
+    private func timelineDateLine(for entry: HistoryEntryModel) -> String {
+        if entry.dateUnknown {
+            return "年月日不明"
+        }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        if entry.isOngoing {
+            return "\(formatter.string(from: entry.startDate)) 〜 継続中"
+        }
+        if Calendar.current.isDate(entry.startDate, inSameDayAs: entry.endDate) {
+            return formatter.string(from: entry.startDate)
+        }
+        return "\(formatter.string(from: entry.startDate)) 〜 \(formatter.string(from: entry.endDate))"
+    }
+
+    @ViewBuilder
+    private func yearSection(year: Int, entries: [HistoryEntryModel]) -> some View {
+        let axisColumnWidth: CGFloat = 90
+        let axisInset = axisColumnWidth / 2
+        let axisColor = Color.blue.opacity(0.6)
+        let leftEntries = entries.filter { isWorldEvent($0) }
+        let rightEntries = entries.filter { !isWorldEvent($0) }
+        let ageText = ageLabel(for: Calendar.current.date(from: DateComponents(year: year, month: 1, day: 1)))
+        let totalWidth = max(0, timelineAvailableWidth - 32)
+        let available = max(0, totalWidth - axisColumnWidth)
+        let leftColumnWidth = available > 0 ? available * 0.4 : 360
+        let rightColumnWidth = available > 0 ? available * 0.6 : 0
+        let rightContentWidth = max(0, rightColumnWidth - 16)
+
+        HStack(alignment: .top, spacing: 0) {
+            if leftEntries.isEmpty {
+                Color.clear.frame(width: leftColumnWidth, height: 0)
+            } else {
+                VStack(spacing: 16) {
+                    ForEach(leftEntries) { entry in
+                        timelineRowCard(
+                            entry,
+                            side: .left,
+                            axisColor: axisColor,
+                            axisInset: axisInset,
+                            isExpanded: expandedEntryID == entry.id
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                expandedEntryID = expandedEntryID == entry.id ? nil : entry.id
+                            }
+                        }
+                    }
+                }
+                .frame(width: leftColumnWidth, alignment: .trailing)
+                .padding(.trailing, 12)
+            }
+
+            VStack(spacing: 6) {
+                ZStack(alignment: .topTrailing) {
+                    Text("\(String(format: "%d", year))年")
+                        .font(.headline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(
+                            LinearGradient(
+                                colors: [Color.blue, Color.purple],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                        .clipShape(Capsule())
+                    if let ageText {
+                        Text(ageText)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .offset(x: 0, y: -16)
+                    }
+                }
+
+                Rectangle()
+                    .fill(axisColor)
+                    .frame(width: 2)
+                    .frame(maxHeight: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .frame(width: axisColumnWidth, alignment: .top)
+
+            if rightEntries.isEmpty {
+                Color.clear.frame(width: rightColumnWidth, height: 0)
+            } else {
+                VStack(spacing: 16) {
+                    ForEach(rightEntries) { entry in
+                        timelineRowCard(
+                            entry,
+                            side: .right,
+                            axisColor: axisColor,
+                            axisInset: axisInset,
+                            isExpanded: expandedEntryID == entry.id
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                expandedEntryID = expandedEntryID == entry.id ? nil : entry.id
+                            }
+                        }
+                    }
+                }
+                .frame(width: rightColumnWidth > 0 ? rightContentWidth : nil, alignment: .leading)
+                .padding(.leading, 12)
+                .padding(.trailing, 16)
+            }
+        }
+    }
+
+    private enum TimelineSide {
+        case left
+        case right
+    }
+
+    @ViewBuilder
+    private func timelineRowCard(
+        _ entry: HistoryEntryModel,
+        side: TimelineSide,
+        axisColor: Color,
+        axisInset: CGFloat,
+        isExpanded: Bool,
+        onToggle: @escaping () -> Void
+    ) -> some View {
+        let category = entry.category
+        let photoData = entry.photoDataList()
+        let categoryName = category?.name ?? "未分類"
+        let displayLines = displayTexts(for: entry, category: category)
+        let categoryColor = category?.color ?? .gray
+
+        let lineWidth: CGFloat = axisInset
+        let cardAlignment: Alignment = side == .left ? .trailing : .leading
+        let overlayAlignment: Alignment = side == .left ? .trailing : .leading
+        let lineAlignment: Alignment = side == .left ? .trailing : .leading
+        let lineOffset: CGFloat = side == .left ? axisInset : -axisInset
+        let firstLine = displayLines.first ?? entry.primaryText(category: category)
+        let secondLine = displayLines.dropFirst().first ?? ""
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(categoryName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(categoryColor)
+                        .clipShape(Capsule())
+
+                    timelineThumbnail(photoData)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(firstLine)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if !secondLine.isEmpty {
+                        Text(secondLine)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+
+                    Text(timelineDateLine(for: entry))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+
+                    if let url = URL(string: entry.url), !entry.url.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "globe")
+                                .foregroundStyle(.secondary)
+                            Link("リンク", destination: url)
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .foregroundStyle(.blue)
+                    }
+                }
+
+                Spacer()
+
+                Button(action: onToggle) {
+                    Image(systemName: "chevron.down")
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Spacer()
+                        Button {
+                            editingEntryID = entry.id
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 28, height: 28)
+                                .background(Color(red: 0.05, green: 0.43, blue: 0.99))
+                                .clipShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    let extraLines = displayLines.dropFirst(2)
+                    if !extraLines.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(extraLines), id: \.self) { line in
+                                Text(line)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    if !entry.comment.isEmpty {
+                        Text(entry.comment)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    timelineExpandedPhotoCarousel(photoData)
+                }
+                .padding(.top, 6)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: side == .left ? nil : .infinity, alignment: cardAlignment)
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color.white)
+                .shadow(color: .black.opacity(0.08), radius: 10, x: 0, y: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(categoryColor.opacity(0.35), lineWidth: 1)
+        )
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(categoryColor)
+                .frame(width: 3)
+                .padding(.vertical, 4)
+        }
+        .overlay(alignment: overlayAlignment) {
+            ZStack(alignment: lineAlignment) {
+                Rectangle()
+                    .fill(axisColor)
+                    .frame(width: lineWidth, height: 2)
+                Circle()
+                    .stroke(categoryColor, lineWidth: 3)
+                    .frame(width: 16, height: 16)
+                    .background(Circle().fill(Color.white))
+            }
+            .offset(x: lineOffset)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard !isCompactLayout else { return }
+            selectedEntryForPhotos = entry
+            loadTimelinePhotos(for: entry)
+        }
+    }
+
+    @ViewBuilder
+    private func timelineExpandedPhotoCarousel(_ photoData: [Data]) -> some View {
+        if photoData.isEmpty {
+            EmptyView()
+        } else {
+            TimelineExpandedCarousel(photoData: photoData)
+        }
+    }
+
+    private struct TimelineExpandedCarousel: View {
+        var photoData: [Data]
+        @State private var selectedIndex = 0
+        @State private var isHovering = false
+
+        var body: some View {
+            VStack(spacing: 8) {
+                GeometryReader { proxy in
+                    let size = proxy.size
+                    ZStack {
+                        if let current = imageView(at: selectedIndex) {
+                            current
+                                .frame(width: size.width)
+                                .shadow(color: .black.opacity(0.22), radius: 14, x: 0, y: 8)
+                        }
+
+                        HStack {
+                            Button {
+                                move(-1)
+                            } label: {
+                                Image(systemName: "chevron.left")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.black.opacity(0.35))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(photoData.count > 1 && shouldShowArrows ? 1 : 0)
+
+                            Spacer()
+
+                            Button {
+                                move(1)
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(Color.black.opacity(0.35))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(photoData.count > 1 && shouldShowArrows ? 1 : 0)
+                        }
+                        .padding(.horizontal, 12)
+                    }
+                    .frame(width: size.width, height: size.height)
+                    .contentShape(Rectangle())
+#if os(macOS)
+                    .onHover { hovering in
+                        isHovering = hovering
+                    }
+#endif
+                    .gesture(
+                        DragGesture(minimumDistance: 20)
+                            .onEnded { value in
+                                if value.translation.width < -30 {
+                                    move(1)
+                                } else if value.translation.width > 30 {
+                                    move(-1)
+                                }
+                            }
+                    )
+                }
+                .frame(height: 240)
+
+                if photoData.count > 1 {
+                    HStack(spacing: 6) {
+                        ForEach(photoData.indices, id: \.self) { index in
+                            if index == selectedIndex {
+                                Capsule()
+                                    .fill(Color.blue)
+                                    .frame(width: 18, height: 6)
+                            } else {
+                                Circle()
+                                    .fill(Color.gray.opacity(0.35))
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                if selectedIndex >= photoData.count {
+                    selectedIndex = 0
+                }
+            }
+        }
+
+        private var shouldShowArrows: Bool {
+#if os(macOS)
+            return isHovering
+#else
+            return true
+#endif
+        }
+
+        private func imageView(at index: Int) -> AnyView? {
+            guard let data = photoData[safe: index] else { return nil }
+#if os(iOS)
+            if let image = cachedUIImage(from: data, maxPixelSize: 1600, kind: "timeline-expanded") {
+                return AnyView(
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                )
+            }
+#else
+            if let image = cachedNSImage(from: data, maxPixelSize: 1600, kind: "timeline-expanded") {
+                return AnyView(
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: 14))
+                )
+            }
+#endif
+            return nil
+        }
+
+        private func move(_ delta: Int) {
+            guard !photoData.isEmpty else { return }
+            let next = (selectedIndex + delta + photoData.count) % photoData.count
+            withAnimation(.easeInOut(duration: 0.2)) {
+                selectedIndex = next
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func timelineThumbnail(_ photoData: [Data]) -> some View {
+        if let data = photoData.first {
+#if os(iOS)
+            if let image = cachedUIImage(from: data, maxPixelSize: 140, kind: "timeline-vertical") {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 54, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                timelineThumbnailPlaceholder
+            }
+#else
+            if let image = cachedNSImage(from: data, maxPixelSize: 140, kind: "timeline-vertical") {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 54, height: 54)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+            } else {
+                timelineThumbnailPlaceholder
+            }
+#endif
+        } else {
+            timelineThumbnailPlaceholder
+        }
+    }
+
+    private var timelineThumbnailPlaceholder: some View {
+        RoundedRectangle(cornerRadius: 12)
+            .fill(Color.secondary.opacity(0.15))
+            .frame(width: 54, height: 54)
+            .overlay(
+                Image(systemName: "photo")
+                    .foregroundStyle(.secondary)
+            )
+    }
+
+    private var sliderWidth: CGFloat {
+#if os(iOS)
+        return horizontalSizeClass == .compact ? 120 : 200
+#else
+        return 200
+#endif
+    }
+
+    private func timelineAxis(range: TimelineRange) -> some View {
+        let totalMonths = max(1, range.totalMonths)
+        let width = CGFloat(totalMonths) * CGFloat(monthScale)
+        let stepMonths = timelineLabelStepMonths(totalMonths: totalMonths)
+        let labels = stride(from: 0, to: totalMonths + 1, by: stepMonths)
+
+        return ZStack(alignment: .topLeading) {
+            Rectangle()
+                .fill(Color.secondary.opacity(0.2))
+                .frame(width: width, height: 1)
+                .offset(y: 16)
+
+            ForEach(Array(labels.enumerated()), id: \.offset) { _, offset in
+                let labelDate = range.date(forMonthOffset: offset)
+                let labelValue = range.dateValue(forMonthOffset: offset)
+                let ageText = ageLabel(for: labelValue)
+                VStack(spacing: 2) {
+                    Text(labelDate)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.primary)
+                    if let ageText {
+                        Text(ageText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Rectangle()
+                        .fill(Color.secondary.opacity(0.3))
+                        .frame(width: 1, height: 8)
+                }
+                .offset(x: CGFloat(offset) * CGFloat(monthScale))
+            }
+        }
+        .frame(height: 40)
+        .background(timelineHeaderBackgroundColor.opacity(0.8))
+        .padding(.leading, labelWidth + rowSpacing)
+    }
+
+    private func timelineLabelStepMonths(totalMonths: Int) -> Int {
+        let minScale = monthScaleRange.lowerBound
+        let maxScale = monthScaleRange.upperBound
+        let clampedScale = max(minScale, min(maxScale, monthScale))
+        let t = (clampedScale - minScale) / (maxScale - minScale)
+        let years = 10.0 - (9.0 * t) // min scale: 10 years, max scale: 1 year
+        let stepYears = max(1, min(10, Int(round(years))))
+        let stepMonths = stepYears * 12
+        return max(1, min(stepMonths, totalMonths))
+    }
+
+    private func timelineRow(category: CategoryModel, range: TimelineRange) -> some View {
+        let rowEntries = filteredEntries.filter { $0.category?.id == category.id }
+        let totalMonths = max(1, range.totalMonths)
+        let width = CGFloat(totalMonths) * CGFloat(monthScale)
+        let grouped = rowGroups(entries: rowEntries, range: range, monthScale: CGFloat(monthScale), itemWidth: timelineItemWidth)
+        let overlapInfo = overlapIndexMap(entries: rowEntries, range: range)
+
+        let rowHeight = rowHeight(for: grouped.count)
+        return HStack(alignment: .center, spacing: rowSpacing) {
+            Text(category.name)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(category.color)
+                .clipShape(Capsule())
+                .frame(width: labelWidth, height: rowHeight, alignment: .center)
+
+            ZStack(alignment: .topLeading) {
+                Rectangle()
+                    .fill(Color.clear)
+                    .frame(width: width, height: rowHeight)
+                    .overlay(alignment: .bottomLeading) {
+                        Rectangle()
+                            .fill(category.color)
+                            .frame(height: 2)
+                    }
+
+                ForEach(Array(grouped.enumerated()), id: \.offset) { rowIndex, row in
+                    let rowYOffset = CGFloat(rowIndex) * rowItemHeight + rowItemPadding
+                    ForEach(Array(row.enumerated()), id: \.offset) { _, entry in
+                        let offset = range.monthOffset(for: entry.startDate)
+                        timelineItem(entry: entry)
+                            .opacity(entryOpacity(for: entry, rowIndex: rowIndex, overlapInfo: overlapInfo, range: range))
+                            .offset(x: CGFloat(offset) * CGFloat(monthScale) - timelineItemInset, y: rowYOffset)
+                    }
+                }
+            }
+            .frame(height: rowHeight)
+        }
+    }
+
+    private func timelineItem(entry: HistoryEntryModel) -> some View {
+        let title = entry.primaryText(category: entry.category)
+        return HStack(spacing: 8) {
+            timelineThumbnail(for: entry)
+            Text(title)
+                .font(.caption2)
+                .lineLimit(1)
+        }
+        .onTapGesture {
+            previewEntry = entry
+        }
+    }
+
+    @ViewBuilder
+    private func timelineThumbnail(for entry: HistoryEntryModel) -> some View {
+        let size = timelineThumbnailSize
+        if let data = entry.photoDataList().first {
+#if os(iOS)
+            if let image = cachedUIImage(from: data, maxPixelSize: 220, kind: "timeline") {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+#else
+            if let image = cachedNSImage(from: data, maxPixelSize: 220, kind: "timeline") {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+#endif
+        } else {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.2))
+                .frame(width: size.width, height: size.height)
+        }
+    }
+
+    private func monthRange(entries: [HistoryEntryModel]) -> TimelineRange {
+        let dates = entries.map { $0.startDate }
+        guard let minDate = dates.min() else {
+            return TimelineRange(minMonth: 0, maxMonth: 0)
+        }
+        let latest = max(dates.max() ?? minDate, Date())
+        return TimelineRange(minDate: minDate, maxDate: latest)
+    }
+
+    private func ageLabel(for date: Date?) -> String? {
+        guard let birthDate, let date else { return nil }
+        let years = Calendar.current.dateComponents([.year], from: birthDate, to: date).year ?? 0
+        guard years >= 0 else { return nil }
+        return "\(years)才"
+    }
+
+    private var rowItemHeight: CGFloat {
+        timelineThumbnailSize.height + 14
+    }
+
+    private var rowItemPadding: CGFloat {
+        8
+    }
+
+    private var timelineItemInset: CGFloat {
+        4
+    }
+
+    private var timelineItemWidth: CGFloat {
+        timelineThumbnailSize.width + 78
+    }
+
+    private var timelineThumbnailSize: CGSize {
+        let base = CGSize(width: 72, height: 48)
+        return CGSize(
+            width: base.width * photoSize.scale,
+            height: base.height * photoSize.scale
+        )
+    }
+
+    private func rowHeight(for rows: Int) -> CGFloat {
+        let count = max(rows, 1)
+        return rowItemPadding * 2 + rowItemHeight * CGFloat(count)
+    }
+
+    private func overlapIndexMap(entries: [HistoryEntryModel], range: TimelineRange) -> [Int: [UUID]] {
+        var map: [Int: [UUID]] = [:]
+        for entry in entries {
+            let offset = range.monthOffset(for: entry.startDate)
+            map[offset, default: []].append(entry.id)
+        }
+        return map
+    }
+
+    private func entryOpacity(for entry: HistoryEntryModel, rowIndex: Int, overlapInfo: [Int: [UUID]], range: TimelineRange) -> Double {
+        let offset = range.monthOffset(for: entry.startDate)
+        guard let ids = overlapInfo[offset], ids.count > 1 else { return 1.0 }
+        return 1.0
+    }
+
+    private var timelineHeaderBackgroundColor: Color {
+#if os(macOS)
+        return Color(nsColor: NSColor.windowBackgroundColor)
+#else
+        return Color(uiColor: UIColor.systemBackground)
+#endif
+    }
+
+    private func rowGroups(entries: [HistoryEntryModel], range: TimelineRange, monthScale: CGFloat, itemWidth: CGFloat) -> [[HistoryEntryModel]] {
+        let sorted = entries.sorted { $0.startDate < $1.startDate }
+        var rows: [[HistoryEntryModel]] = []
+        var rowRanges: [[ClosedRange<CGFloat>]] = []
+
+        for entry in sorted {
+            let offset = range.monthOffset(for: entry.startDate)
+            let x = CGFloat(offset) * monthScale - timelineItemInset
+            let span = x...(x + itemWidth)
+            var placed = false
+            for index in rows.indices {
+                let overlaps = rowRanges[index].contains { existing in
+                    existing.overlaps(span)
+                }
+                if !overlaps {
+                    rows[index].append(entry)
+                    rowRanges[index].append(span)
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                rows.append([entry])
+                rowRanges.append([span])
+            }
+        }
+        return rows
+    }
+}
+
+private struct TimelineRange {
+    let minMonth: Int
+    let maxMonth: Int
+
+    init(minDate: Date, maxDate: Date) {
+        let calendar = Calendar.current
+        let minComp = calendar.dateComponents([.year, .month], from: minDate)
+        let maxComp = calendar.dateComponents([.year, .month], from: maxDate)
+        let minMonthValue = (minComp.year ?? 0) * 12 + (minComp.month ?? 1) - 1
+        let maxMonthValue = (maxComp.year ?? 0) * 12 + (maxComp.month ?? 1) - 1
+        self.minMonth = minMonthValue
+        self.maxMonth = max(maxMonthValue, minMonthValue)
+    }
+
+    init(minMonth: Int, maxMonth: Int) {
+        self.minMonth = minMonth
+        self.maxMonth = maxMonth
+    }
+
+    var totalMonths: Int {
+        maxMonth - minMonth + 1
+    }
+
+    func monthOffset(for date: Date) -> Int {
+        let calendar = Calendar.current
+        let comp = calendar.dateComponents([.year, .month], from: date)
+        let monthValue = (comp.year ?? 0) * 12 + (comp.month ?? 1) - 1
+        return max(0, monthValue - minMonth)
+    }
+
+    func date(forMonthOffset offset: Int) -> String {
+        let value = minMonth + offset
+        let year = value / 12
+        let month = (value % 12) + 1
+        return "\(year).\(month)"
+    }
+
+    func dateValue(forMonthOffset offset: Int) -> Date? {
+        let value = minMonth + offset
+        let year = value / 12
+        let month = (value % 12) + 1
+        return Calendar.current.date(from: DateComponents(year: year, month: month, day: 1))
+    }
+}
+
+private enum TimelinePhotoSize: String, CaseIterable, Identifiable {
+    case small
+    case medium
+    case large
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .small:
+            return "小"
+        case .medium:
+            return "中"
+        case .large:
+            return "大"
+        }
+    }
+
+    var scale: CGFloat {
+        switch self {
+        case .small:
+            return 1.0
+        case .medium:
+            return 1.5
+        case .large:
+            return 3.0
+        }
+    }
+}
+
+private struct HistoryGridView: View {
+    var categories: [CategoryModel]
+    var entries: [HistoryEntryModel]
+    @Binding var selectedFilter: CategoryFilter
+    var isUnknownMode: Bool
+    var listMode: ListMode
+    var isCompact: Bool
+    @Binding var searchText: String
+    var onEdit: (UUID) -> Void
+    var onDelete: (HistoryEntryModel) -> Void
+    var onPreview: (HistoryEntryModel) -> Void
+    var onAssignCategory: (UUID) -> Void
+    var onRefresh: () async -> Void
+    var canLoadMore: Bool = false
+    var onLoadMore: () -> Void = {}
+
+    private func autoLoadMoreIfNeeded(currentEntryID: UUID) {
+        guard canLoadMore else { return }
+        guard currentEntryID == entries.last?.id else { return }
+        onLoadMore()
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let layout = gridLayout(for: proxy.size.width)
+            let cardWidth = layout.cardWidth
+            let columns = layout.columns
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        if isUnknownMode {
+                            Text("MyHistory（年月日不明）")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Picker("カテゴリー", selection: $selectedFilter) {
+                                Text("すべて").tag(CategoryFilter.all)
+                                Text("未分類").tag(CategoryFilter.unassigned)
+                                ForEach(categories) { category in
+                                    Text(category.name).tag(CategoryFilter.category(category.id))
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        TextField("フリーワードで検索", text: $searchText)
+                            .textFieldStyle(.roundedBorder)
+                            .disableAutocorrection(true)
+#if os(iOS)
+                            .textInputAutocapitalization(.never)
+#endif
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
+                        ForEach(entries, id: \.id) { entry in
+                            let category = entry.category
+                            let photoData = entry.photoDataList()
+                            let categoryName = category?.name ?? "未分類"
+                            let categoryColor = category?.color ?? .gray
+                            if !photoData.isEmpty {
+                                let compactCard = listMode == .smallCard
+                                HistoryEntryCard(
+                                    title: entry.primaryText(category: category),
+                                    dateText: entry.dateRangeText(),
+                                    details: displayTexts(for: entry, category: category),
+                                    photoData: photoData,
+                                    categoryName: categoryName,
+                                    categoryColor: categoryColor,
+                                    onEdit: { onEdit(entry.id) },
+                                    cardWidth: cardWidth,
+                                    showOnlyFirstPhoto: true,
+                                    isCompactCard: compactCard
+                                )
+                                .frame(width: cardWidth)
+                                .contextMenu {
+                                    Button("編集") { onEdit(entry.id) }
+                                    if entry.category == nil {
+                                        Button("カテゴリーを選択") { onAssignCategory(entry.id) }
+                                    }
+                                    Button("削除", role: .destructive) { onDelete(entry) }
+                                }
+                                .onTapGesture {
+                                    onPreview(entry)
+                                }
+                                .onAppear {
+                                    autoLoadMoreIfNeeded(currentEntryID: entry.id)
+                                }
+                            } else {
+                                HistoryTextCard(
+                                    title: entry.primaryText(category: category),
+                                    dateText: entry.dateRangeText(),
+                                    details: displayTexts(for: entry, category: category),
+                                    onEdit: { onEdit(entry.id) },
+                                    cardWidth: cardWidth
+                                )
+                                .contextMenu {
+                                    Button("編集") { onEdit(entry.id) }
+                                    if entry.category == nil {
+                                        Button("カテゴリーを選択") { onAssignCategory(entry.id) }
+                                    }
+                                    Button("削除", role: .destructive) { onDelete(entry) }
+                                }
+                                .onTapGesture {
+                                    onPreview(entry)
+                                }
+                                .onAppear {
+                                    autoLoadMoreIfNeeded(currentEntryID: entry.id)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.vertical, 8)
+            }
+#if os(iOS)
+            .refreshable {
+                await onRefresh()
+            }
+#endif
+        }
+    }
+
+    private func gridLayout(for width: CGFloat) -> (cardWidth: CGFloat, columns: [GridItem]) {
+#if os(macOS)
+        let spacing: CGFloat = 12
+        let padding: CGFloat = 32
+        let targetWidth: CGFloat = listMode == .smallCard ? 180 : 280
+        let available = max(0, width - padding)
+        let count = max(1, Int((available + spacing) / (targetWidth + spacing)))
+        let cardWidth = min(targetWidth, (available - (CGFloat(count - 1) * spacing)) / CGFloat(count))
+        let columns = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: count)
+        return (cardWidth, columns)
+#else
+        let spacing: CGFloat = 12
+        let padding: CGFloat = 32
+        let available = max(0, width - padding)
+        if listMode == .smallCard {
+            let count = isCompact ? 2 : 4
+            let cardWidth = (available - (CGFloat(count - 1) * spacing)) / CGFloat(count)
+            let columns = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: count)
+            return (cardWidth, columns)
+        } else {
+            let count = isCompact ? 2 : 3
+            let cardWidth = (available - (CGFloat(count - 1) * spacing)) / CGFloat(count)
+            let columns = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: count)
+            return (cardWidth, columns)
+        }
+#endif
+    }
+}
+
+private struct CategoryAssignSheet: View {
+    var categories: [CategoryModel]
+    @Binding var selectedCategoryID: UUID?
+    var onAssign: (UUID?) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Picker("カテゴリー", selection: $selectedCategoryID) {
+                    ForEach(categories) { category in
+                        Text(category.name).tag(category.id as UUID?)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+            .navigationTitle("カテゴリーを選択")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { onAssign(nil) }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("設定") { onAssign(selectedCategoryID) }
+                        .disabled(selectedCategoryID == nil)
+                }
+            }
+        }
+        .onAppear {
+            if selectedCategoryID == nil {
+                selectedCategoryID = categories.first?.id
+            }
+        }
+    }
+}
+
+private struct EditCategoryAssignView: View {
+    var categories: [CategoryModel]
+    @Binding var selectedCategoryID: UUID?
+    var onAssign: (UUID?) -> Void
+
+    var body: some View {
+        Form {
+            Section {
+                Text("カテゴリが未設定のため、編集するカテゴリを選択してください。")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Picker("カテゴリー", selection: $selectedCategoryID) {
+                    ForEach(categories) { category in
+                        Text(category.name).tag(category.id as UUID?)
+                    }
+                }
+                .pickerStyle(.menu)
+            }
+
+            Button("編集を開始") {
+                onAssign(selectedCategoryID)
+            }
+            .disabled(selectedCategoryID == nil)
+        }
+        .navigationTitle("カテゴリーを選択")
+        .onAppear {
+            if selectedCategoryID == nil {
+                selectedCategoryID = categories.first?.id
+            }
+        }
+    }
+}
+
+private struct EditEntrySheet: View {
+    var categories: [CategoryModel]
+    @Bindable var entry: HistoryEntryModel
+    var onClose: () -> Void
+
+    @Environment(\.modelContext) private var modelContext
+    @State private var selectedCategoryID: UUID?
+    @State private var lastCategoryID: UUID?
+
+    var body: some View {
+        let resolvedEntry = fetchEntry(id: entry.id)
+        let currentEntry = resolvedEntry ?? entry
+        let fallbackCategory = categories.first
+        let activeCategory = categories.first(where: { $0.id == (selectedCategoryID ?? currentEntry.category?.id) }) ?? currentEntry.category ?? fallbackCategory
+
+        VStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("カテゴリー")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(categories) { category in
+                            let isSelected = (selectedCategoryID ?? currentEntry.category?.id) == category.id
+                            Button {
+                                selectedCategoryID = category.id
+                            } label: {
+                                Text(category.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(isSelected ? .white : .primary)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule()
+                                            .fill(isSelected ? category.color : Color.secondary.opacity(0.15))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+
+            if let activeCategory, let resolvedEntry {
+                EntryEditorView(
+                    title: "履歴を編集",
+                    category: activeCategory,
+                    entry: resolvedEntry
+                )
+            } else {
+                Text("カテゴリーを作成してください。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("履歴を編集")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("完了") {
+                    try? modelContext.save()
+                    onClose()
+                }
+            }
+        }
+        .onAppear {
+            let currentID = currentEntry.category?.id ?? categories.first?.id
+            selectedCategoryID = currentID
+            lastCategoryID = currentID
+            if let category = resolvedEntry?.category {
+                resolvedEntry?.updateCategorySnapshot(category: category)
+                resolvedEntry?.ensureValuesByNameBackfill(for: category)
+            }
+        }
+        .onChange(of: selectedCategoryID) { _, newValue in
+            guard let newID = newValue,
+                  newID != lastCategoryID,
+                  let resolvedEntry,
+                  let newCategory = categories.first(where: { $0.id == newID }) else {
+                return
+            }
+            if let oldCategory = resolvedEntry.category {
+                let byName = resolvedEntry.valuesByName(from: oldCategory)
+                resolvedEntry.category = newCategory
+                resolvedEntry.applyValuesByName(byName, category: newCategory)
+            } else {
+                resolvedEntry.category = newCategory
+                resolvedEntry.ensureValuesByNameBackfill(for: newCategory)
+            }
+            lastCategoryID = newID
+        }
+    }
+
+    private func fetchEntry(id: UUID) -> HistoryEntryModel? {
+        let descriptor = FetchDescriptor<HistoryEntryModel>(
+            predicate: #Predicate<HistoryEntryModel> { $0.id == id }
+        )
+        return try? modelContext.fetch(descriptor).first
+    }
+}
+
+private struct RestoringOverlayView: View {
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.25)
+                .ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("復元中…")
+                     .font(.headline)
+            }
+            .padding(24)
+            .background(.ultraThinMaterial)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .shadow(radius: 12)
+        }
+    }
+}
+
+private func displayTexts(for entry: HistoryEntryModel, category: CategoryModel?) -> [String] {
+    guard let category else { return [] }
+    let ids = category.displayFieldIDs()
+    if ids.isEmpty { return [] }
+    let fields = category.fields ?? []
+    return ids.compactMap { id in
+        guard let field = fields.first(where: { $0.id == id }) else { return nil }
+        if let value = displayValue(for: field, entry: entry), !value.isEmpty {
+            return value
+        }
+        return nil
+    }
+}
+
+private func uniqueCategoriesForPicker(_ categories: [CategoryModel]) -> [CategoryModel] {
+    let defaultKeys = Set(DefaultCategoryFactory.defaultCategories().compactMap { $0.defaultKey })
+    var seenDefaultKeys = Set<String>()
+    var result: [CategoryModel] = []
+
+    for category in categories {
+        if let key = category.defaultKey, defaultKeys.contains(key) {
+            if seenDefaultKeys.contains(key) {
+                continue
+            }
+            let sameKey = categories.filter { $0.defaultKey == key }
+            let keep = sameKey.max { (lhs, rhs) in
+                let leftScore = (lhs.isDefault ? 1 : 0, lhs.entries?.count ?? 0)
+                let rightScore = (rhs.isDefault ? 1 : 0, rhs.entries?.count ?? 0)
+                return leftScore < rightScore
+            }
+            if let keep {
+                result.append(keep)
+                seenDefaultKeys.insert(key)
+            }
+        } else {
+            result.append(category)
+        }
+    }
+    return result
+}
+
+private func displayValue(for field: FieldDefinitionModel, entry: HistoryEntryModel) -> String? {
+    switch field.standardKey {
+    case .startDate:
+        return entry.dateUnknown ? nil : DateFormatter.short.string(from: entry.startDate)
+        case .endDate:
+        if entry.dateUnknown || entry.isOngoing {
+            return nil
+        }
+        return DateFormatter.short.string(from: entry.endDate)
+    case .url:
+        return entry.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : entry.url
+    case .comment:
+        return entry.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : entry.comment
+    case .tags:
+        return entry.tags.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : entry.tags
+    case .photos:
+        return entry.photoDataList().isEmpty ? nil : "写真あり"
+    case .active:
+        return entry.isActive ? "有効" : "無効"
+    case nil:
+        switch field.type {
+        case .text, .textArea, .url, .comboBox:
+            return entry.value(for: field)?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        case .number:
+            if let number = entry.value(for: field)?.numberValue {
+                return NumberFormatter.decimal.string(from: NSNumber(value: number))
+            }
+            return nil
+        case .date:
+            if let date = entry.value(for: field)?.dateValue {
+                return DateFormatter.short.string(from: date)
+            }
+            return nil
+        case .toggle:
+            if let value = entry.value(for: field)?.toggleValue {
+                return value ? "有効" : "無効"
+            }
+            return nil
+        }
+    }
+}
+
+private struct NewEntryView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Environment(\.dismiss) private var dismiss
+    var categories: [CategoryModel]
+
+    @State private var selectedCategoryID: UUID?
+    @State private var draftEntry = HistoryEntryModel()
+
+    var body: some View {
+        let pickerCategories = uniqueCategoriesForPicker(categories)
+        VStack(alignment: .leading, spacing: 12) {
+            Picker("カテゴリー", selection: $selectedCategoryID) {
+                ForEach(pickerCategories) { category in
+                    Text(category.name).tag(category.id as UUID?)
+                }
+            }
+            .pickerStyle(.menu)
+
+            if let category = pickerCategories.first(where: { $0.id == (selectedCategoryID ?? pickerCategories.first?.id) }) {
+                EntryEditorView(
+                    title: "新規History追加",
+                    category: category,
+                    entry: draftEntry,
+                    onSave: {
+                        draftEntry.category = category
+                        modelContext.insert(draftEntry)
+                        try? modelContext.save()
+                        draftEntry = HistoryEntryModel()
+                        dismiss()
+                    },
+                    onCancel: {
+                        dismiss()
+                    }
+                )
+            } else {
+                Text("カテゴリーを作成してください。")
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding()
+        .navigationTitle("新規History追加")
+        .onAppear {
+            if selectedCategoryID == nil {
+                selectedCategoryID = pickerCategories.first?.id
+            }
+            if draftEntry.category == nil {
+                draftEntry = HistoryEntryModel()
+            }
+        }
+    }
+}
+
+private struct CategorySettingsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query private var appMeta: [AppMeta]
+    @Query private var entries: [HistoryEntryModel]
+    var categories: [CategoryModel]
+    @Binding var currentItem: SidebarItem
+    @Binding var listFilter: CategoryFilter
+
+    @State private var selectedCategoryID: UUID?
+    @State private var editingCategory: CategoryModel?
+    @State private var showingNewCategory = false
+    @State private var pendingDeleteCategoryID: UUID?
+    @State private var showingFirstDeleteAlert = false
+    @State private var showingSecondDeleteAlert = false
+    @State private var showingRestoreAlert = false
+    @State private var showingRestoreError = false
+    @State private var restoreErrorMessage = ""
+    @State private var restorePreviewMessage = ""
+    @State private var showingBackupPicker = false
+    @State private var availableBackups: [BackupSnapshot] = []
+    @State private var restorePreviewPayload: BackupPayload? = nil
+    @State private var showingBackupResult = false
+    @State private var backupResultMessage = ""
+    @State private var showingFixIDAlert = false
+    @State private var showingCategoryDedupAlert = false
+    @State private var isRestoring = false
+    @State private var showingRestoreCompleted = false
+    @State private var restoreCompletedMessage = "復元が完了しました。"
+    @State private var showingSeedDummyAlert = false
+    @State private var showingExportFile = false
+    @State private var exportDocument = ExportFileDocument(data: Data())
+    @State private var showingImportFile = false
+    @State private var importPackage: ExportPackage?
+    @State private var showingImportConfirm = false
+    @State private var showingImportError = false
+    @State private var importErrorMessage = ""
+    @State private var showingWorldExportFile = false
+    @State private var worldExportDocument = ExportFileDocument(data: Data())
+    @State private var showingWorldImportFile = false
+    @State private var worldImportPackage: ExportPackage?
+    @State private var showingWorldImportConfirm = false
+    @State private var showingWorldImportError = false
+    @State private var worldImportErrorMessage = ""
+    @State private var showingWorldDownloadConfirm = false
+    @State private var showingWorldDownloadError = false
+    @State private var worldDownloadErrorMessage = ""
+    @State private var didEnsureAppMeta = false
+#if os(iOS)
+    @State private var editMode: EditMode = .inactive
+    @State private var showingExportShare = false
+    @State private var exportShareURL: URL? = nil
+    @State private var showingWorldExportShare = false
+    @State private var worldExportShareURL: URL? = nil
+    @State private var showingImportPicker = false
+    @State private var showingWorldImportPicker = false
+#endif
+    private let protectedDefaultNames = Set(DefaultCategoryFactory.defaultCategories().map { $0.name })
+    private let worldEventsRemoteURL = URL(string: "https://github.com/maoyabu/myHistory/releases/latest/download/MyHistory-WorldEvents.json")
+
+    private var displayCategories: [CategoryModel] {
+        uniqueCategoriesForPicker(categories).sorted {
+            if $0.orderIndex == $1.orderIndex {
+                return $0.name < $1.name
+            }
+            return $0.orderIndex < $1.orderIndex
+        }
+    }
+
+    private var entryCountByID: [UUID: Int] {
+        entries.reduce(into: [:]) { result, entry in
+            if let id = entry.category?.id {
+                result[id, default: 0] += 1
+            }
+        }
+    }
+
+    private var categoriesForList: [CategoryModel] {
+        displayCategories
+    }
+
+    private func isProtectedCategory(_ category: CategoryModel) -> Bool {
+        category.isDefault || protectedDefaultNames.contains(category.name)
+    }
+
+    var body: some View {
+        Group {
+#if os(iOS)
+            settingsDecorators(
+                settingsListBase
+                    .environment(\.editMode, $editMode)
+                    .toolbar {
+                        ToolbarItem(placement: .automatic) {
+                            Button(editMode == .active ? "完了" : "並び替え") {
+                                editMode = (editMode == .active) ? .inactive : .active
+                            }
+                        }
+                    }
+            )
+#else
+            settingsDecorators(settingsListBase)
+#endif
+        }
+        .onAppear { ensureAppMetaExists() }
+    }
+
+    @ViewBuilder
+    private var settingsListBase: some View {
+        let onSeedDummyAction: () -> Void = { showingSeedDummyAlert = true }
+        let onSelectAction: (CategoryModel) -> Void = { selectCategory($0) }
+        let onMoveUpAction: (CategoryModel) -> Void = { moveCategoryUp($0) }
+        let onMoveDownAction: (CategoryModel) -> Void = { moveCategoryDown($0) }
+        let onMoveAction: (IndexSet, Int) -> Void = { moveCategories(from: $0, to: $1) }
+        let onAddAction: () -> Void = { startAddCategory() }
+        let onBackupAction: () -> Void = { performManualBackup() }
+        let onRestoreAction: () -> Void = { startRestoreFlow() }
+        let onFixIDAction: () -> Void = { showFixIDAlert() }
+        let onDedupAction: () -> Void = { showCategoryDedupAlert() }
+        let onDeleteAction: (CategoryModel) -> Void = { requestDeleteCategory($0) }
+        let onExportAction: () -> Void = { startExportFile() }
+        let onImportAction: () -> Void = { startImportFile() }
+        let onWorldExportAction: () -> Void = { startWorldExportFile() }
+        let onWorldImportAction: () -> Void = { startWorldImportFile() }
+        let onWorldDownloadAction: () -> Void = { showingWorldDownloadConfirm = true }
+        let currentMeta = appMeta.first(where: { $0.id == AppMeta.sharedID })
+
+        CategorySettingsListView(
+            categories: categoriesForList,
+            entryCountByID: entryCountByID,
+            isProtected: isProtectedCategory,
+            onSelect: onSelectAction,
+            onMoveUp: onMoveUpAction,
+            onMoveDown: onMoveDownAction,
+            onMove: onMoveAction,
+            onAdd: onAddAction,
+            onBackup: onBackupAction,
+            onRestore: onRestoreAction,
+            onFixID: onFixIDAction,
+            onDedupCategories: onDedupAction,
+            onSeedDummy: onSeedDummyAction,
+            onRequestDelete: onDeleteAction,
+            onExportFile: onExportAction,
+            onImportFile: onImportAction,
+            onWorldExport: onWorldExportAction,
+            onWorldImport: onWorldImportAction,
+            onWorldDownload: onWorldDownloadAction,
+            initialEntryLimit: currentMeta?.initialEntryLimit ?? 20,
+            onChangeInitialEntryLimit: { newValue in
+                let clamped = max(5, min(newValue, 200))
+                let meta: AppMeta
+                if let existing = appMeta.first(where: { $0.id == AppMeta.sharedID }) {
+                    meta = existing
+                } else {
+                    let created = AppMeta()
+                    modelContext.insert(created)
+                    meta = created
+                }
+                meta.initialEntryLimit = clamped
+                try? modelContext.save()
+            }
+        )
+    }
+
+    private func settingsDecorators<Content: View>(_ content: Content) -> some View {
+        let base = content.navigationTitle("システム設定")
+        let withAlerts = settingsAlerts(base)
+        let withFiles = settingsFileOperations(withAlerts)
+        let withSheets = settingsSheets(withFiles)
+        return settingsOverlay(withSheets)
+    }
+
+    private func ensureAppMetaExists() {
+        guard !didEnsureAppMeta else { return }
+        didEnsureAppMeta = true
+        if appMeta.first(where: { $0.id == AppMeta.sharedID }) == nil {
+            modelContext.insert(AppMeta())
+            try? modelContext.save()
+        }
+    }
+
+    private func settingsAlerts<Content: View>(_ content: Content) -> some View {
+        content
+            .alert("カテゴリーを削除しますか？", isPresented: $showingFirstDeleteAlert) {
+                Button("キャンセル", role: .cancel) { }
+                Button("削除する", role: .destructive) {
+                    showingSecondDeleteAlert = true
+                }
+            } message: {
+                Text("削除するとカテゴリーに紐づく履歴も削除されます。")
+            }
+            .alert("本当に削除しますか？", isPresented: $showingSecondDeleteAlert) {
+                Button("キャンセル", role: .cancel) { }
+                Button("削除を確定", role: .destructive) {
+                    if let deleteID = pendingDeleteCategoryID {
+                        if let category = categories.first(where: { $0.id == deleteID }) {
+                            modelContext.delete(category)
+                        }
+                    }
+                    pendingDeleteCategoryID = nil
+                    editingCategory = nil
+                }
+            } message: {
+                Text("この操作は取り消せません。")
+            }
+            .alert("バックアップから復元しますか？", isPresented: $showingRestoreAlert) {
+                Button("キャンセル", role: .cancel) { }
+                Button("復元する", role: .destructive) {
+                    restoreFromBackup()
+                }
+            } message: {
+                Text(restorePreviewMessage)
+            }
+            .confirmationDialog("復元するバックアップを選択してください", isPresented: $showingBackupPicker) {
+                ForEach(availableBackups, id: \.id) { snapshot in
+                    Button(backupPickerLabel(for: snapshot)) {
+                        prepareRestorePreview(snapshot: snapshot)
+                    }
+                }
+                Button("キャンセル", role: .cancel) { }
+            } message: {
+                Text("端末別バックアップから復元先を選択してください。")
+            }
+            .alert("ID重複を修正しますか？", isPresented: $showingFixIDAlert) {
+                Button("キャンセル", role: .cancel) { }
+                Button("修正する", role: .destructive) {
+                    let result = fixDuplicateEntryIDs()
+                    backupResultMessage = result
+                    showingBackupResult = true
+                }
+            } message: {
+                Text("履歴データのID重複を検出し、重複分に新しいIDを割り当てます。")
+            }
+            .alert("重複カテゴリを統合しますか？", isPresented: $showingCategoryDedupAlert) {
+                Button("キャンセル", role: .cancel) { }
+                Button("統合する", role: .destructive) {
+                    let result = forceDeduplicateCategories()
+                    backupResultMessage = result
+                    showingBackupResult = true
+                }
+            } message: {
+                Text("同名のカテゴリを統合し、履歴は削除せず統合先に移動します。")
+            }
+            .alert("復元に失敗しました", isPresented: $showingRestoreError) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(restoreErrorMessage)
+            }
+            .alert("復元が完了しました", isPresented: $showingRestoreCompleted) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(restoreCompletedMessage)
+            }
+            .alert("バックアップ結果", isPresented: $showingBackupResult) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(backupResultMessage)
+            }
+            .alert("ファイルから取り込みますか？", isPresented: $showingImportConfirm) {
+                Button("キャンセル", role: .cancel) { }
+                Button("取り込む", role: .destructive) {
+                    performImportRestore()
+                }
+            } message: {
+                Text(importConfirmMessage())
+            }
+            .alert("取り込みに失敗しました", isPresented: $showingImportError) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(importErrorMessage)
+            }
+            .alert("世の中の出来事を取り込みますか？", isPresented: $showingWorldImportConfirm) {
+                Button("キャンセル", role: .cancel) { }
+                Button("取り込む", role: .destructive) {
+                    performWorldImportRestore()
+                }
+            } message: {
+                Text(worldImportConfirmMessage())
+            }
+            .alert("世の中の出来事の取り込みに失敗しました", isPresented: $showingWorldImportError) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(worldImportErrorMessage)
+            }
+            .alert("世の中の出来事を最新版に更新しますか？", isPresented: $showingWorldDownloadConfirm) {
+                Button("キャンセル", role: .cancel) { }
+                Button("更新する", role: .destructive) {
+                    downloadLatestWorldEvents()
+                }
+            } message: {
+                Text("GitHubから最新の世の中の出来事をダウンロードして置き換えます。")
+            }
+            .alert("世の中の出来事の更新に失敗しました", isPresented: $showingWorldDownloadError) {
+                Button("OK", role: .cancel) { }
+            } message: {
+                Text(worldDownloadErrorMessage)
+            }
+#if DEBUG
+            .alert("スクショ用ダミーデータを投入しますか？", isPresented: $showingSeedDummyAlert) {
+                Button("キャンセル", role: .cancel) { }
+                Button("投入する", role: .destructive) {
+                    seedDummyData()
+                }
+            } message: {
+                Text("既存の履歴データとカスタムカテゴリーは削除され、スクリーンショット用のデータに置き換わります。")
+            }
+#endif
+    }
+
+    private func settingsFileOperations<Content: View>(_ content: Content) -> some View {
+        content
+            .fileExporter(
+                isPresented: $showingExportFile,
+                document: exportDocument,
+                contentType: .json,
+                defaultFilename: "MyHistory-Export"
+            ) { _ in }
+            .fileExporter(
+                isPresented: $showingWorldExportFile,
+                document: worldExportDocument,
+                contentType: .json,
+                defaultFilename: "MyHistory-WorldEvents"
+            ) { _ in }
+            .fileImporter(
+                isPresented: $showingImportFile,
+                allowedContentTypes: [.json]
+            ) { result in
+                handleImportResult(result)
+            }
+            .fileImporter(
+                isPresented: $showingWorldImportFile,
+                allowedContentTypes: [.json]
+            ) { result in
+                handleWorldImportResult(result)
+            }
+    }
+
+    private func settingsSheets<Content: View>(_ content: Content) -> some View {
+        content
+            .sheet(isPresented: $showingNewCategory) {
+                NewCategorySheet { newCategory in
+                    newCategory.orderIndex = (displayCategories.map { $0.orderIndex }.max() ?? -1) + 1
+                    modelContext.insert(newCategory)
+                    selectedCategoryID = newCategory.id
+                }
+            }
+            .sheet(item: $editingCategory) { category in
+                NavigationStack {
+                    CategoryEditorView(
+                        category: category,
+                        onDelete: {
+                            pendingDeleteCategoryID = category.id
+                            showingFirstDeleteAlert = true
+                        },
+                        onDone: {
+                            editingCategory = nil
+                        }
+                    )
+                    .toolbar {
+#if os(iOS)
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完了") {
+                                editingCategory = nil
+                            }
+                        }
+#endif
+                    }
+                }
+            }
+#if os(iOS)
+            .sheet(isPresented: $showingExportShare) {
+                if let url = exportShareURL {
+                    ActivityShareView(items: [url])
+                }
+            }
+            .sheet(isPresented: $showingWorldExportShare) {
+                if let url = worldExportShareURL {
+                    ActivityShareView(items: [url])
+                }
+            }
+            .sheet(isPresented: $showingImportPicker) {
+                DocumentPickerView(allowedTypes: [.json, .data]) { result in
+                    handleImportResult(result)
+                }
+            }
+            .sheet(isPresented: $showingWorldImportPicker) {
+                DocumentPickerView(allowedTypes: [.json, .data]) { result in
+                    handleWorldImportResult(result)
+                }
+            }
+#endif
+    }
+
+    private func settingsOverlay<Content: View>(_ content: Content) -> some View {
+        content
+            .onAppear {
+                if selectedCategoryID == nil {
+                    selectedCategoryID = nil
+                }
+                normalizeCategoryOrderIfNeeded()
+            }
+            .overlay {
+                if isRestoring {
+                    RestoringOverlayView()
+                }
+            }
+    }
+
+    private func startExportFile() {
+#if os(macOS)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = exportFileName(prefix: "MyHistory")
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let data = try makeExportPackageData()
+                try data.write(to: url)
+            } catch {
+                importErrorMessage = "書き出しに失敗しました: \(error.localizedDescription)"
+                showingImportError = true
+            }
+        }
+#else
+        do {
+            let data = try makeExportPackageData()
+            let url = try writeTempExportFile(prefix: "MyHistory", data: data)
+            exportShareURL = url
+            showingExportShare = true
+        } catch {
+            importErrorMessage = "書き出しに失敗しました: \(error.localizedDescription)"
+            showingImportError = true
+        }
+#endif
+    }
+
+    private func startImportFile() {
+#if os(macOS)
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let data = try Data(contentsOf: url)
+                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
+                importPackage = package
+                showingImportConfirm = true
+            } catch {
+                importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                showingImportError = true
+            }
+        }
+#else
+        showingImportPicker = true
+#endif
+    }
+
+    private func handleImportResult(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            do {
+                let data = try Data(contentsOf: url)
+                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
+                importPackage = package
+                showingImportConfirm = true
+            } catch {
+                importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                showingImportError = true
+            }
+        case .failure(let error):
+            importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+            showingImportError = true
+        }
+    }
+
+    private func startWorldExportFile() {
+#if os(macOS)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = exportFileName(prefix: "MyHistory-WorldEvents")
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let data = try makeWorldEventsExportPackageData()
+                try data.write(to: url)
+            } catch {
+                worldImportErrorMessage = "書き出しに失敗しました: \(error.localizedDescription)"
+                showingWorldImportError = true
+            }
+        }
+#else
+        do {
+            let data = try makeWorldEventsExportPackageData()
+            let url = try writeTempExportFile(prefix: "MyHistory-WorldEvents", data: data)
+            worldExportShareURL = url
+            showingWorldExportShare = true
+        } catch {
+            worldImportErrorMessage = "書き出しに失敗しました: \(error.localizedDescription)"
+            showingWorldImportError = true
+        }
+#endif
+    }
+
+    private func startWorldImportFile() {
+#if os(macOS)
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                let data = try Data(contentsOf: url)
+                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
+                worldImportPackage = package
+                showingWorldImportConfirm = true
+            } catch {
+                worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                showingWorldImportError = true
+            }
+        }
+#else
+        showingWorldImportPicker = true
+#endif
+    }
+
+    private func handleWorldImportResult(_ result: Result<URL, Error>) {
+        switch result {
+        case .success(let url):
+            do {
+                let data = try Data(contentsOf: url)
+                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
+                worldImportPackage = package
+                showingWorldImportConfirm = true
+            } catch {
+                worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                showingWorldImportError = true
+            }
+        case .failure(let error):
+            worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+            showingWorldImportError = true
+        }
+    }
+
+    private func importConfirmMessage() -> String {
+        guard let package = importPackage else {
+            return "このMacのデータを上書きして取り込みます。よろしいですか？"
+        }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        let dateText = formatter.string(from: package.createdAt)
+        let uniqueCategoryCount = uniqueBackupCategoryCount(for: package.payload)
+        return """
+        書き出し日時: \(dateText)
+        カテゴリ数: \(uniqueCategoryCount)
+        履歴数: \(package.payload.entries.count)
+
+        このMacのデータを上書きして取り込みます。よろしいですか？
+        """
+    }
+
+    private func worldImportConfirmMessage() -> String {
+        guard let package = worldImportPackage else {
+            return "世の中の出来事を上書きして取り込みます。よろしいですか？"
+        }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        let dateText = formatter.string(from: package.createdAt)
+        let worldPayload = worldEventsPayload(from: package.payload)
+        let categoryCount = uniqueBackupCategoryCount(for: worldPayload)
+        let entryCount = worldPayload.entries.count
+        return """
+        書き出し日時: \(dateText)
+        世の中の出来事 カテゴリ数: \(categoryCount)
+        世の中の出来事 履歴数: \(entryCount)
+
+        既存の世の中の出来事は削除され、新しいデータに置き換わります。よろしいですか？
+        """
+    }
+
+    private func uniqueBackupCategoryCount(for payload: BackupPayload) -> Int {
+        let defaultKeys = Set(DefaultCategoryFactory.defaultCategories().compactMap { $0.defaultKey })
+        let entryCounts = Dictionary(grouping: payload.entries.compactMap { $0.categoryID }, by: { $0 })
+            .mapValues { $0.count }
+        var seenDefaultKeys = Set<String>()
+        var result: [BackupCategory] = []
+
+        for category in payload.categories {
+            if let key = category.defaultKey, defaultKeys.contains(key) {
+                if seenDefaultKeys.contains(key) {
+                    continue
+                }
+                let sameKey = payload.categories.filter { $0.defaultKey == key }
+                let keep = sameKey.max { lhs, rhs in
+                    let leftScore = (lhs.isDefault ? 1 : 0, entryCounts[lhs.id] ?? 0)
+                    let rightScore = (rhs.isDefault ? 1 : 0, entryCounts[rhs.id] ?? 0)
+                    return leftScore < rightScore
+                }
+                if let keep {
+                    result.append(keep)
+                    seenDefaultKeys.insert(key)
+                }
+            } else {
+                result.append(category)
+            }
+        }
+
+        return result.count
+    }
+
+    private func performImportRestore() {
+        guard let package = importPackage else { return }
+        currentItem = .list
+        listFilter = .all
+        isRestoring = true
+
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(200))
+            do {
+                try restoreFromPayload(package.payload, meta: package.appMeta)
+                isRestoring = false
+                restoreCompletedMessage = "ファイル取り込みが完了しました。"
+                showingRestoreCompleted = true
+            } catch {
+                isRestoring = false
+                importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                showingImportError = true
+            }
+        }
+    }
+
+    private func performWorldImportRestore() {
+        guard let package = worldImportPackage else { return }
+        currentItem = .list
+        listFilter = .all
+        isRestoring = true
+
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(200))
+            do {
+                try restoreWorldEventsFromPayload(package.payload)
+                isRestoring = false
+                restoreCompletedMessage = "世の中の出来事の取り込みが完了しました。"
+                showingRestoreCompleted = true
+            } catch {
+                isRestoring = false
+                worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                showingWorldImportError = true
+            }
+        }
+    }
+
+    private func downloadLatestWorldEvents() {
+        guard let url = worldEventsRemoteURL else {
+            worldDownloadErrorMessage = "ダウンロードURLが不正です。"
+            showingWorldDownloadError = true
+            return
+        }
+        currentItem = .list
+        listFilter = .all
+        isRestoring = true
+
+        Task { @MainActor in
+            do {
+                let (data, response) = try await URLSession.shared.data(from: url)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    throw URLError(.badServerResponse)
+                }
+                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
+                try restoreWorldEventsFromPayload(package.payload)
+                isRestoring = false
+                restoreCompletedMessage = "世の中の出来事の更新が完了しました。"
+                showingRestoreCompleted = true
+            } catch {
+                isRestoring = false
+                worldDownloadErrorMessage = "更新に失敗しました: \(error.localizedDescription)"
+                showingWorldDownloadError = true
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var categorySettingsSection: some View {
+        EmptyView()
+    }
+
+    @ViewBuilder
+    private var dataManagementSection: some View {
+        EmptyView()
+    }
+
+    private func moveCategories(from source: IndexSet, to destination: Int) {
+        var ordered = displayCategories
+        ordered.move(fromOffsets: source, toOffset: destination)
+        for (index, category) in ordered.enumerated() {
+            category.orderIndex = index
+        }
+        try? modelContext.save()
+    }
+
+    private func moveCategory(_ category: CategoryModel, direction: Int) {
+        var ordered = displayCategories
+        guard let index = ordered.firstIndex(where: { $0.id == category.id }) else { return }
+        let newIndex = index + direction
+        guard newIndex >= 0 && newIndex < ordered.count else { return }
+        ordered.move(fromOffsets: IndexSet(integer: index), toOffset: newIndex > index ? newIndex + 1 : newIndex)
+        for (index, category) in ordered.enumerated() {
+            category.orderIndex = index
+        }
+        try? modelContext.save()
+    }
+
+    private func moveCategoryUp(_ category: CategoryModel) {
+        moveCategory(category, direction: -1)
+    }
+
+    private func moveCategoryDown(_ category: CategoryModel) {
+        moveCategory(category, direction: 1)
+    }
+
+    private func selectCategory(_ category: CategoryModel) {
+        selectedCategoryID = category.id
+        editingCategory = category
+    }
+
+    private func requestDeleteCategory(_ category: CategoryModel) {
+        pendingDeleteCategoryID = category.id
+        showingFirstDeleteAlert = true
+    }
+
+    private func startAddCategory() {
+        showingNewCategory = true
+    }
+
+    private func showFixIDAlert() {
+        showingFixIDAlert = true
+    }
+
+    private func showCategoryDedupAlert() {
+        showingCategoryDedupAlert = true
+    }
+
+    private func normalizeCategoryOrderIfNeeded() {
+        let ordered = displayCategories
+        var needsUpdate = false
+        for (index, category) in ordered.enumerated() {
+            if category.orderIndex != index {
+                category.orderIndex = index
+                needsUpdate = true
+            }
+        }
+        if needsUpdate {
+            try? modelContext.save()
+        }
+    }
+
+    private func forceDeduplicateCategories() -> String {
+        editingCategory = nil
+        selectedCategoryID = nil
+        _ = categories.count
+        let removed = dedupeCategoriesNow(categories: categories, modelContext: modelContext)
+        _ = categories.count
+        if removed == 0 {
+            return "重複カテゴリは見つかりませんでした。"
+        }
+        return "重複カテゴリを \(removed) 件統合しました。"
+    }
+
+    private func performManualBackup() {
+        do {
+            try BackupStore.backup(categories: categories, entries: entries, in: modelContext)
+            let dateText: String
+            if let date = BackupStore.latestBackupDate(in: modelContext) {
+                let formatter = DateFormatter()
+                formatter.dateStyle = .medium
+                formatter.timeStyle = .short
+                dateText = formatter.string(from: date)
+            } else {
+                dateText = "不明"
+            }
+            let counts = countsByCategoryName(from: entries)
+            let countsText = formatCountsList(counts)
+            let snapshotCount = BackupStore.snapshotCount(in: modelContext)
+            backupResultMessage = """
+            バックアップを作成しました。
+            日時: \(dateText)
+            保存数: \(snapshotCount)（端末別最新）
+
+            カテゴリ別件数:
+            \(countsText)
+            """
+        } catch {
+            backupResultMessage = "バックアップ作成に失敗しました: \(error.localizedDescription)"
+        }
+        showingBackupResult = true
+    }
+
+    private func makeExportPackageData() throws -> Data {
+        let payload = makeBackupPayload()
+        let meta = makeBackupAppMeta()
+        let package = ExportPackage(version: 1, createdAt: Date(), appMeta: meta, payload: payload)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        return try encoder.encode(package)
+    }
+
+    private func makeWorldEventsExportPackageData() throws -> Data {
+        let payload = makeWorldEventsPayload()
+        if payload.categories.isEmpty && payload.entries.isEmpty {
+            throw BackupStore.BackupError.backupNotFound
+        }
+        let meta = makeBackupAppMeta()
+        let package = ExportPackage(version: 1, createdAt: Date(), appMeta: meta, payload: payload)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted]
+        return try encoder.encode(package)
+    }
+
+    private func makeBackupPayload() -> BackupPayload {
+        BackupPayload(
+            createdAt: Date(),
+            deviceName: exportDeviceName(),
+            devicePlatform: exportDevicePlatform(),
+            categories: categories.map { category in
+                BackupCategory(
+                    id: category.id,
+                    name: category.name,
+                    colorHex: category.colorHex,
+                    isDefault: category.isDefault,
+                    defaultKey: category.defaultKey,
+                    orderIndex: category.orderIndex,
+                    displayFieldIDsData: category.displayFieldIDsData,
+                    fields: (category.fields ?? []).map { field in
+                        BackupField(
+                            id: field.id,
+                            name: field.name,
+                            typeRaw: field.typeRaw,
+                            standardKeyRaw: field.standardKeyRaw,
+                            customTypeName: field.customTypeName,
+                            isStandard: field.isStandard,
+                            isRequired: field.isRequired,
+                            orderIndex: field.orderIndex
+                        )
+                    }
+                )
+            },
+            entries: entries.map { entry in
+                BackupEntry(
+                    id: entry.id,
+                    categoryID: entry.category?.id,
+                    categoryNameSnapshot: entry.categoryNameSnapshot,
+                    categoryDefaultKeySnapshot: entry.categoryDefaultKeySnapshot,
+                    dateUnknown: entry.dateUnknown,
+                    isOngoing: entry.isOngoing,
+                    startDate: entry.startDate,
+                    endDate: entry.endDate,
+                    url: entry.url,
+                    comment: entry.comment,
+                    tags: entry.tags,
+                    photos: entry.photos,
+                    isActive: entry.isActive,
+                    customValuesData: entry.customValuesData,
+                    customValuesByNameData: entry.customValuesByNameData,
+                    photosData: entry.photosData
+                )
+            }
+        )
+    }
+
+    private func makeWorldEventsPayload() -> BackupPayload {
+        let worldCategories = categories.filter { $0.defaultKey == "worldEvents" }
+        let worldCategoryIDs = Set(worldCategories.map { $0.id })
+        let worldEntries = entries.filter { entry in
+            if let id = entry.category?.id, worldCategoryIDs.contains(id) {
+                return true
+            }
+            if entry.categoryDefaultKeySnapshot == "worldEvents" {
+                return true
+            }
+            return false
+        }
+        return BackupPayload(
+            createdAt: Date(),
+            deviceName: exportDeviceName(),
+            devicePlatform: exportDevicePlatform(),
+            categories: worldCategories.map { category in
+                BackupCategory(
+                    id: category.id,
+                    name: category.name,
+                    colorHex: category.colorHex,
+                    isDefault: category.isDefault,
+                    defaultKey: category.defaultKey,
+                    orderIndex: category.orderIndex,
+                    displayFieldIDsData: category.displayFieldIDsData,
+                    fields: (category.fields ?? []).map { field in
+                        BackupField(
+                            id: field.id,
+                            name: field.name,
+                            typeRaw: field.typeRaw,
+                            standardKeyRaw: field.standardKeyRaw,
+                            customTypeName: field.customTypeName,
+                            isStandard: field.isStandard,
+                            isRequired: field.isRequired,
+                            orderIndex: field.orderIndex
+                        )
+                    }
+                )
+            },
+            entries: worldEntries.map { entry in
+                BackupEntry(
+                    id: entry.id,
+                    categoryID: entry.category?.id,
+                    categoryNameSnapshot: entry.categoryNameSnapshot,
+                    categoryDefaultKeySnapshot: entry.categoryDefaultKeySnapshot,
+                    dateUnknown: entry.dateUnknown,
+                    isOngoing: entry.isOngoing,
+                    startDate: entry.startDate,
+                    endDate: entry.endDate,
+                    url: entry.url,
+                    comment: entry.comment,
+                    tags: entry.tags,
+                    photos: entry.photos,
+                    isActive: entry.isActive,
+                    customValuesData: entry.customValuesData,
+                    customValuesByNameData: entry.customValuesByNameData,
+                    photosData: entry.photosData
+                )
+            }
+        )
+    }
+
+    private func worldEventsPayload(from payload: BackupPayload) -> BackupPayload {
+        let worldCategories = payload.categories.filter { $0.defaultKey == "worldEvents" }
+        let worldIDs = Set(worldCategories.map { $0.id })
+        let worldEntries = payload.entries.filter { entry in
+            if let id = entry.categoryID, worldIDs.contains(id) {
+                return true
+            }
+            return entry.categoryDefaultKeySnapshot == "worldEvents"
+        }
+        return BackupPayload(
+            createdAt: payload.createdAt,
+            deviceName: payload.deviceName,
+            devicePlatform: payload.devicePlatform,
+            categories: worldCategories,
+            entries: worldEntries
+        )
+    }
+
+    private func makeBackupAppMeta() -> BackupAppMeta {
+        if let meta = appMeta.first {
+            return BackupAppMeta(
+                didSeedDefaults: meta.didSeedDefaults,
+                lastSeedAt: meta.lastSeedAt,
+                ownerName: meta.ownerName,
+                birthDate: meta.birthDate,
+                bloodTypeRaw: meta.bloodTypeRaw,
+                customFieldTypeOptionsData: meta.customFieldTypeOptionsData
+            )
+        }
+        return BackupAppMeta(
+            didSeedDefaults: false,
+            lastSeedAt: nil,
+            ownerName: "",
+            birthDate: nil,
+            bloodTypeRaw: BloodType.unknown.rawValue,
+            customFieldTypeOptionsData: Data()
+        )
+    }
+
+    private func exportDeviceName() -> String {
+#if os(iOS)
+        return UIDevice.current.name
+#else
+        return Host.current().localizedName ?? "Mac"
+#endif
+    }
+
+    private func exportDevicePlatform() -> String {
+#if os(iOS)
+        return "iOS"
+#else
+        return "macOS"
+#endif
+    }
+
+    private func exportFileName(prefix: String) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmm"
+        let stamp = formatter.string(from: Date())
+        return "\(prefix)_\(stamp).json"
+    }
+
+    private func writeTempExportFile(prefix: String, data: Data) throws -> URL {
+        let filename = exportFileName(prefix: prefix)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
+        try data.write(to: url, options: [.atomic])
+        return url
+    }
+
+    private func formatCountsList(_ counts: [String: Int]) -> String {
+        let keys = counts.keys.sorted()
+        if keys.isEmpty { return "(データなし)" }
+        return keys.map { key in
+            "\(key)：\(counts[key] ?? 0)"
+        }.joined(separator: "\n")
+    }
+
+#if DEBUG
+    private func seedDummyData() {
+        entries.forEach { modelContext.delete($0) }
+        categories.filter { !$0.isDefault }.forEach { modelContext.delete($0) }
+
+        let templates = DefaultCategoryFactory.defaultCategories()
+        var defaultsByKey: [String: CategoryModel] = [:]
+        for template in templates {
+            if let key = template.defaultKey,
+               let existing = categories.first(where: { $0.defaultKey == key }) {
+                defaultsByKey[key] = existing
+            } else {
+                modelContext.insert(template)
+                if let key = template.defaultKey {
+                    defaultsByKey[key] = template
+                }
+            }
+        }
+
+        let hobbyFields: [FieldDefinitionModel] = [
+            FieldDefinitionModel(name: "タイトル", type: .text, orderIndex: 0),
+            FieldDefinitionModel(name: "メモ", type: .textArea, orderIndex: 1)
+        ]
+        let hobby = DefaultCategoryFactory.makeCustomCategory(
+            name: "趣味",
+            color: .purple,
+            customFields: hobbyFields,
+            orderIndex: (templates.map { $0.orderIndex }.max() ?? 0) + 1
+        )
+        modelContext.insert(hobby)
+
+        let calendar = Calendar.current
+        func makeDate(_ year: Int, _ month: Int, _ day: Int) -> Date {
+            calendar.date(from: DateComponents(year: year, month: month, day: day)) ?? Date()
+        }
+
+        let photoA = makeDummyImageData(colorIndex: 0, size: CGSize(width: 900, height: 600))
+        let photoB = makeDummyImageData(colorIndex: 1, size: CGSize(width: 900, height: 600))
+        let photoC = makeDummyImageData(colorIndex: 2, size: CGSize(width: 900, height: 600))
+        let photoD = makeDummyImageData(colorIndex: 3, size: CGSize(width: 900, height: 600))
+        let photoE = makeDummyImageData(colorIndex: 4, size: CGSize(width: 900, height: 600))
+
+        func addEntry(
+            category: CategoryModel,
+            title: String,
+            subtitle: String?,
+            start: Date,
+            end: Date,
+            ongoing: Bool = false,
+            comment: String,
+            photos: [Data]
+        ) {
+            let entry = HistoryEntryModel(category: category)
+            entry.category = category
+            entry.dateUnknown = false
+            entry.isOngoing = ongoing
+            entry.startDate = start
+            entry.endDate = end
+            entry.comment = comment
+            entry.tags = "サンプル"
+            entry.url = "https://example.com"
+            entry.setPhotos(photos)
+            entry.photos = "\(photos.count)"
+
+            let custom = category.orderedFields().filter { !$0.isStandard }
+            if let first = custom.first {
+                entry.setValue(.text(title), for: first, category: category)
+            }
+            if let second = custom.dropFirst().first, let subtitle {
+                entry.setValue(.text(subtitle), for: second, category: category)
+            }
+            entry.updateCategorySnapshot(category: category)
+            modelContext.insert(entry)
+        }
+
+        if let employment = defaultsByKey["employment"] {
+            addEntry(
+                category: employment,
+                title: "株式会社サンプル", 
+                subtitle: "企画部",
+                start: makeDate(2018, 4, 1),
+                end: makeDate(2021, 3, 31),
+                comment: "プロジェクト推進のサンプルテキスト。",
+                photos: [photoA, photoB].compactMap { $0 }
+            )
+            addEntry(
+                category: employment,
+                title: "デザイン工房", 
+                subtitle: "制作チーム",
+                start: makeDate(2021, 4, 1),
+                end: makeDate(2024, 3, 31),
+                ongoing: true,
+                comment: "現在も継続中。",
+                photos: [photoC].compactMap { $0 }
+            )
+        }
+
+        if let education = defaultsByKey["education"] {
+            addEntry(
+                category: education,
+                title: "大学", 
+                subtitle: "サンプル大学",
+                start: makeDate(2010, 4, 1),
+                end: makeDate(2014, 3, 31),
+                comment: "学びの内容を記録。",
+                photos: [photoD].compactMap { $0 }
+            )
+            addEntry(
+                category: education,
+                title: "高校", 
+                subtitle: "サンプル高校",
+                start: makeDate(2007, 4, 1),
+                end: makeDate(2010, 3, 31),
+                comment: "部活動の思い出。",
+                photos: [photoE].compactMap { $0 }
+            )
+        }
+
+        if let residence = defaultsByKey["residence"] {
+            addEntry(
+                category: residence,
+                title: "東京の住まい", 
+                subtitle: "東京都",
+                start: makeDate(2015, 6, 1),
+                end: makeDate(2018, 3, 31),
+                comment: "住まいの記録。",
+                photos: [photoB].compactMap { $0 }
+            )
+            addEntry(
+                category: residence,
+                title: "横浜の住まい", 
+                subtitle: "神奈川県",
+                start: makeDate(2018, 4, 1),
+                end: makeDate(2021, 5, 31),
+                comment: "海の近く。",
+                photos: [photoC].compactMap { $0 }
+            )
+        }
+
+        addEntry(
+            category: hobby,
+            title: "カフェ巡り", 
+            subtitle: "週末の楽しみ",
+            start: makeDate(2020, 1, 1),
+            end: makeDate(2022, 12, 31),
+            comment: "お気に入りのお店を記録。",
+            photos: [photoA, photoD].compactMap { $0 }
+        )
+
+        try? modelContext.save()
+    }
+
+    private func makeDummyImageData(colorIndex: Int, size: CGSize) -> Data? {
+        let safeIndex = max(0, min(colorIndex, 4))
+#if os(iOS)
+        let palette: [UIColor] = [
+            .systemBlue,
+            .systemGreen,
+            .systemOrange,
+            .systemPurple,
+            .systemTeal
+        ]
+        let color = palette[safeIndex]
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let image = renderer.image { ctx in
+            color.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+        }
+        return image.jpegData(compressionQuality: 0.85)
+#else
+        let palette: [NSColor] = [
+            .systemBlue,
+            .systemGreen,
+            .systemOrange,
+            .systemPurple,
+            .systemTeal
+        ]
+        let color = palette[safeIndex]
+        let image = NSImage(size: size)
+        image.lockFocus()
+        color.setFill()
+        NSBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
+        image.unlockFocus()
+        guard let tiff = image.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else { return nil }
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+#endif
+    }
+#endif
+
+    private func prepareRestorePreview() {
+        do {
+            let payload = try BackupStore.latestBackupPayload(in: modelContext)
+            let localCounts = countsByCategoryName(from: entries)
+            let backupCounts = countsByCategoryName(from: payload)
+
+            let deviceLabel = currentDeviceLabel()
+            let orderedNames = orderedCategoryNamesForRestore(
+                localCategories: categories,
+                backupPayload: payload,
+                backupCounts: backupCounts,
+                localCounts: localCounts
+            )
+            let comparison = formatCountsComparison(
+                backupCounts,
+                localCounts,
+                deviceLabel: deviceLabel,
+                orderedNames: orderedNames
+            )
+            let formatter = DateFormatter()
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .short
+            let dateText = formatter.string(from: payload.createdAt)
+            let deviceText = [payload.devicePlatform, payload.deviceName]
+                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " / ")
+
+            var message = "バックアップ日時: \(dateText)\n"
+            if !deviceText.isEmpty {
+                message += "作成端末: \(deviceText)\n"
+            }
+            message += "\nカテゴリ  バックアップ → 端末(\(deviceLabel))\n"
+            message += comparison
+            message += "\n\n端末内データは全て削除され、選択したバックアップで再構築されます。\n本当に復元しますか？"
+
+            restorePreviewMessage = message
+            showingRestoreAlert = true
+        } catch {
+            restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
+            showingRestoreError = true
+        }
+    }
+
+    private func startRestoreFlow() {
+        do {
+            availableBackups = try BackupStore.listSnapshots(in: modelContext)
+            if availableBackups.isEmpty {
+                restoreErrorMessage = "バックアップが見つかりません。"
+                showingRestoreError = true
+                return
+            }
+            showingBackupPicker = true
+        } catch {
+            restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
+            showingRestoreError = true
+        }
+    }
+
+    private func prepareRestorePreview(snapshot: BackupSnapshot) {
+        do {
+            let payload = try BackupStore.loadPayload(for: snapshot)
+            restorePreviewPayload = payload
+            let localCounts = countsByCategoryName(from: entries)
+            let backupCounts = countsByCategoryName(from: payload)
+
+            let deviceLabel = currentDeviceLabel()
+            let orderedNames = orderedCategoryNamesForRestore(
+                localCategories: categories,
+                backupPayload: payload,
+                backupCounts: backupCounts,
+                localCounts: localCounts
+            )
+            let comparison = formatCountsComparison(
+                backupCounts,
+                localCounts,
+                deviceLabel: deviceLabel,
+                orderedNames: orderedNames
+            )
+            let formatter = DateFormatter()
+            formatter.dateStyle = .medium
+            formatter.timeStyle = .short
+            let dateText = formatter.string(from: payload.createdAt)
+            let deviceText = backupDeviceText(from: payload, snapshot: snapshot)
+
+            var message = "バックアップ日時: \(dateText)\n"
+            if !deviceText.isEmpty {
+                message += "作成端末: \(deviceText)\n"
+            }
+            message += "\nカテゴリ  バックアップ → 端末(\(deviceLabel))\n"
+            message += comparison
+            message += "\n\n端末内データは全て削除され、選択したバックアップで再構築されます。\n本当に復元しますか？"
+
+            restorePreviewMessage = message
+            showingRestoreAlert = true
+        } catch {
+            restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
+            showingRestoreError = true
+        }
+    }
+
+    private func backupPickerLabel(for snapshot: BackupSnapshot) -> String {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        let dateText = formatter.string(from: snapshot.createdAt)
+        let deviceText = [snapshot.devicePlatform, snapshot.deviceName]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        if deviceText.isEmpty {
+            return dateText
+        }
+        return "\(dateText)  \(deviceText)"
+    }
+
+    private func backupDeviceText(from payload: BackupPayload, snapshot: BackupSnapshot) -> String {
+        let payloadText = [payload.devicePlatform, payload.deviceName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        if !payloadText.isEmpty {
+            return payloadText
+        }
+        let snapshotText = [snapshot.devicePlatform, snapshot.deviceName]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " / ")
+        return snapshotText
+    }
+
+    private func countsByCategoryName(from entries: [HistoryEntryModel]) -> [String: Int] {
+        var result: [String: Int] = [:]
+        for entry in entries {
+            let name = entry.category?.name ?? "未分類"
+            result[name, default: 0] += 1
+        }
+        return result
+    }
+
+    private func countsByCategoryName(from payload: BackupPayload) -> [String: Int] {
+        var nameByID: [UUID: String] = [:]
+        for category in payload.categories {
+            nameByID[category.id] = category.name
+        }
+        var result: [String: Int] = [:]
+        for entry in payload.entries {
+            let name = entry.categoryID.flatMap { nameByID[$0] } ?? "未分類"
+            result[name, default: 0] += 1
+        }
+        return result
+    }
+
+    private func formatCountsComparison(
+        _ backup: [String: Int],
+        _ local: [String: Int],
+        deviceLabel: String,
+        orderedNames: [String]
+    ) -> String {
+        let keys = orderedNames
+        if keys.isEmpty { return "(データなし)" }
+        let maxName = keys.map { $0.count }.max() ?? 0
+        let maxBackup = keys.map { String(backup[$0] ?? 0).count }.max() ?? 1
+        let maxLocal = keys.map { String(local[$0] ?? 0).count }.max() ?? 1
+
+        return keys.map { name in
+            let namePadded = name.padding(toLength: maxName, withPad: " ", startingAt: 0)
+            let backupStr = String(backup[name] ?? 0).padding(toLength: maxBackup, withPad: " ", startingAt: 0)
+            let localStr = String(local[name] ?? 0).padding(toLength: maxLocal, withPad: " ", startingAt: 0)
+            return "\(namePadded)  \(backupStr) → \(localStr)"
+        }.joined(separator: "\n")
+    }
+
+    private func orderedCategoryNamesForRestore(
+        localCategories: [CategoryModel],
+        backupPayload: BackupPayload,
+        backupCounts: [String: Int],
+        localCounts: [String: Int]
+    ) -> [String] {
+        var ordered = localCategories
+            .sorted {
+                if $0.orderIndex == $1.orderIndex {
+                    return $0.name < $1.name
+                }
+                return $0.orderIndex < $1.orderIndex
+            }
+            .map { $0.name }
+
+        let backupNames = backupPayload.categories.map { $0.name }
+        let extras = Set(backupCounts.keys)
+            .union(localCounts.keys)
+            .subtracting(ordered)
+            .union(backupNames.filter { !ordered.contains($0) })
+        if !extras.isEmpty {
+            ordered.append(contentsOf: extras.sorted())
+        }
+        return ordered
+    }
+
+    private func currentDeviceLabel() -> String {
+#if os(iOS)
+        return UIDevice.current.model
+#elseif os(macOS)
+        return "Mac"
+#else
+        return "端末"
+#endif
+    }
+
+    private func restoreFromBackup() {
+        currentItem = .list
+        listFilter = .all
+        isRestoring = true
+
+        Task { @MainActor in
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(200))
+            do {
+                let payload: BackupPayload
+                if let prepared = restorePreviewPayload {
+                    payload = prepared
+                } else {
+                    payload = try BackupStore.loadMostRecent(in: modelContext)
+                }
+                try restoreFromPayload(payload, meta: nil)
+                restorePreviewPayload = nil
+                isRestoring = false
+                restoreCompletedMessage = "復元が完了しました。"
+                showingRestoreCompleted = true
+            } catch {
+                isRestoring = false
+                restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
+                showingRestoreError = true
+            }
+        }
+    }
+
+    private func restoreFromPayload(_ payload: BackupPayload, meta: BackupAppMeta?) throws {
+        if payload.categories.isEmpty {
+            throw BackupStore.BackupError.backupNotFound
+        }
+
+        for entry in entries {
+            modelContext.delete(entry)
+        }
+        for category in categories {
+            modelContext.delete(category)
+        }
+        try modelContext.save()
+
+        var categoryMap: [UUID: CategoryModel] = [:]
+        for backupCategory in payload.categories {
+            let category = CategoryModel(
+                name: backupCategory.name,
+                colorHex: backupCategory.colorHex,
+                isDefault: backupCategory.isDefault,
+                defaultKey: backupCategory.defaultKey,
+                orderIndex: backupCategory.orderIndex,
+                fields: [],
+                displayFieldIDsData: backupCategory.displayFieldIDsData
+            )
+            category.id = backupCategory.id
+            modelContext.insert(category)
+            categoryMap[category.id] = category
+
+            let restoredFields: [FieldDefinitionModel] = backupCategory.fields.map { backupField in
+                let field = FieldDefinitionModel(
+                    name: backupField.name,
+                    type: FieldType(rawValue: backupField.typeRaw) ?? .text,
+                    customTypeName: backupField.customTypeName,
+                    standardKey: backupField.standardKeyRaw.flatMap { StandardFieldKey(rawValue: $0) },
+                    isStandard: backupField.isStandard,
+                    isRequired: backupField.isRequired,
+                    orderIndex: backupField.orderIndex
+                )
+                field.id = backupField.id
+                field.category = category
+                return field
+            }
+            category.fields = restoredFields
+        }
+
+        for backupEntry in payload.entries {
+            let entry = HistoryEntryModel()
+            entry.id = backupEntry.id
+            modelContext.insert(entry)
+
+            entry.dateUnknown = backupEntry.dateUnknown
+            entry.isOngoing = backupEntry.isOngoing
+            entry.startDate = backupEntry.startDate
+            entry.endDate = backupEntry.endDate
+            entry.url = backupEntry.url
+            entry.comment = backupEntry.comment
+            entry.tags = backupEntry.tags
+            entry.photos = backupEntry.photos
+            entry.isActive = backupEntry.isActive
+            entry.customValuesData = backupEntry.customValuesData
+            entry.customValuesByNameData = backupEntry.customValuesByNameData
+            entry.photosData = backupEntry.photosData
+            entry.categoryNameSnapshot = backupEntry.categoryNameSnapshot
+            entry.categoryDefaultKeySnapshot = backupEntry.categoryDefaultKeySnapshot
+
+            if let categoryID = backupEntry.categoryID, let category = categoryMap[categoryID] {
+                entry.category = category
+            } else if let key = backupEntry.categoryDefaultKeySnapshot,
+                      let category = categoryMap.values.first(where: { $0.defaultKey == key }) {
+                entry.category = category
+            } else if !backupEntry.categoryNameSnapshot.isEmpty,
+                      let category = categoryMap.values.first(where: { $0.name == backupEntry.categoryNameSnapshot }) {
+                entry.category = category
+            }
+        }
+
+        if let meta {
+            let target = appMeta.first ?? AppMeta(didSeedDefaults: meta.didSeedDefaults)
+            if target.id != AppMeta.sharedID {
+                target.id = AppMeta.sharedID
+            }
+            target.didSeedDefaults = meta.didSeedDefaults
+            target.lastSeedAt = meta.lastSeedAt
+            target.ownerName = meta.ownerName
+            target.birthDate = meta.birthDate
+            target.bloodTypeRaw = meta.bloodTypeRaw
+            target.customFieldTypeOptionsData = meta.customFieldTypeOptionsData
+            if appMeta.first == nil {
+                modelContext.insert(target)
+            }
+        }
+
+        try modelContext.save()
+    }
+
+    private func restoreWorldEventsFromPayload(_ payload: BackupPayload) throws {
+        let worldPayload = worldEventsPayload(from: payload)
+        if worldPayload.categories.isEmpty && worldPayload.entries.isEmpty {
+            throw BackupStore.BackupError.backupNotFound
+        }
+
+        let worldCategories = categories.filter { $0.defaultKey == "worldEvents" }
+        let worldCategoryIDs = Set(worldCategories.map { $0.id })
+        let worldEntries = entries.filter { entry in
+            if let id = entry.category?.id, worldCategoryIDs.contains(id) {
+                return true
+            }
+            return entry.categoryDefaultKeySnapshot == "worldEvents"
+        }
+
+        worldEntries.forEach { modelContext.delete($0) }
+        worldCategories.forEach { modelContext.delete($0) }
+        try modelContext.save()
+
+        var categoryMap: [UUID: CategoryModel] = [:]
+        for backupCategory in worldPayload.categories {
+            let category = CategoryModel(
+                name: backupCategory.name,
+                colorHex: backupCategory.colorHex,
+                isDefault: backupCategory.isDefault,
+                defaultKey: backupCategory.defaultKey,
+                orderIndex: backupCategory.orderIndex,
+                fields: [],
+                displayFieldIDsData: backupCategory.displayFieldIDsData
+            )
+            category.id = backupCategory.id
+            modelContext.insert(category)
+            categoryMap[category.id] = category
+
+            let restoredFields: [FieldDefinitionModel] = backupCategory.fields.map { backupField in
+                let field = FieldDefinitionModel(
+                    name: backupField.name,
+                    type: FieldType(rawValue: backupField.typeRaw) ?? .text,
+                    customTypeName: backupField.customTypeName,
+                    standardKey: backupField.standardKeyRaw.flatMap { StandardFieldKey(rawValue: $0) },
+                    isStandard: backupField.isStandard,
+                    isRequired: backupField.isRequired,
+                    orderIndex: backupField.orderIndex
+                )
+                field.id = backupField.id
+                field.category = category
+                return field
+            }
+            category.fields = restoredFields
+        }
+
+        for backupEntry in worldPayload.entries {
+            let entry = HistoryEntryModel()
+            entry.id = backupEntry.id
+            modelContext.insert(entry)
+
+            entry.dateUnknown = backupEntry.dateUnknown
+            entry.isOngoing = backupEntry.isOngoing
+            entry.startDate = backupEntry.startDate
+            entry.endDate = backupEntry.endDate
+            entry.url = backupEntry.url
+            entry.comment = backupEntry.comment
+            entry.tags = backupEntry.tags
+            entry.photos = backupEntry.photos
+            entry.isActive = backupEntry.isActive
+            entry.customValuesData = backupEntry.customValuesData
+            entry.customValuesByNameData = backupEntry.customValuesByNameData
+            entry.photosData = backupEntry.photosData
+            entry.categoryNameSnapshot = backupEntry.categoryNameSnapshot
+            entry.categoryDefaultKeySnapshot = backupEntry.categoryDefaultKeySnapshot
+
+            if let categoryID = backupEntry.categoryID, let category = categoryMap[categoryID] {
+                entry.category = category
+            } else if let key = backupEntry.categoryDefaultKeySnapshot,
+                      let category = categoryMap.values.first(where: { $0.defaultKey == key }) {
+                entry.category = category
+            } else if !backupEntry.categoryNameSnapshot.isEmpty,
+                      let category = categoryMap.values.first(where: { $0.name == backupEntry.categoryNameSnapshot }) {
+                entry.category = category
+            }
+        }
+
+        try modelContext.save()
+    }
+
+    private func fixDuplicateEntryIDs() -> String {
+        var seen = Set<UUID>()
+        var updatedCount = 0
+        for entry in entries {
+            if seen.contains(entry.id) {
+                entry.id = UUID()
+                updatedCount += 1
+            } else {
+                seen.insert(entry.id)
+            }
+        }
+        do {
+            try modelContext.save()
+        } catch {
+            return "修正は完了しましたが保存に失敗しました: \(error.localizedDescription)"
+        }
+        if updatedCount == 0 {
+            return "重複IDは見つかりませんでした。"
+        }
+        return "重複IDを \(updatedCount) 件修正しました。"
+    }
+}
+
+private struct PersonalSettingsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query private var appMeta: [AppMeta]
+
+    @State private var didEnsureMeta = false
+    @State private var hasBirthDate = false
+
+    private var meta: AppMeta? {
+        appMeta.first
+    }
+
+    var body: some View {
+        Group {
+            if let meta {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        HStack(spacing: 12) {
+                            Text("氏名")
+                                .font(.headline)
+                            TextField("氏名", text: Binding(
+                                get: { meta.ownerName },
+                                set: {
+                                    meta.ownerName = $0
+                                    persistMeta()
+                                }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                        }
+
+                        VStack(alignment: .leading, spacing: 10) {
+                            Toggle("生年月日を設定", isOn: $hasBirthDate)
+
+                            DatePicker(
+                                "生年月日",
+                                selection: Binding(
+                                    get: { meta.birthDate ?? Date() },
+                                    set: {
+                                        meta.birthDate = $0
+                                        persistMeta()
+                                    }
+                                ),
+                                displayedComponents: .date
+                            )
+                            .disabled(!hasBirthDate)
+                        }
+
+                        HStack(spacing: 12) {
+                            Text("血液型")
+                                .font(.headline)
+                            Picker("血液型", selection: Binding(
+                                get: { meta.bloodType },
+                                set: {
+                                    meta.bloodType = $0
+                                    persistMeta()
+                                }
+                            )) {
+                                ForEach(BloodType.allCases) { type in
+                                    Text(type.displayName).tag(type)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                    }
+                    .font(.title3)
+                    .frame(maxWidth: 400, alignment: .leading)
+                    .padding(24)
+                }
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .navigationTitle("個人設定")
+        .onAppear {
+            ensureMeta()
+        }
+        .onChange(of: hasBirthDate) { _, newValue in
+            guard let meta else { return }
+            if newValue {
+                if meta.birthDate == nil {
+                    meta.birthDate = Date()
+                }
+            } else {
+                meta.birthDate = nil
+            }
+            persistMeta()
+        }
+    }
+
+    private func ensureMeta() {
+        guard !didEnsureMeta else { return }
+        didEnsureMeta = true
+        if meta == nil {
+            let newMeta = AppMeta(didSeedDefaults: true)
+            modelContext.insert(newMeta)
+            persistMeta()
+        }
+        hasBirthDate = meta?.birthDate != nil
+    }
+
+    private func persistMeta() {
+        do {
+            try modelContext.save()
+        } catch {
+            // Non-blocking; CloudKit will retry.
+        }
+    }
+}
+
+private struct CategoryRowView: View {
+    var category: CategoryModel
+    var entryCount: Int
+    var isProtected: Bool
+    var onSelect: () -> Void
+
+    var body: some View {
+        Button {
+            onSelect()
+        } label: {
+            HStack {
+                Circle()
+                    .fill(category.color)
+                    .frame(width: 10, height: 10)
+                Text(category.name)
+                Spacer()
+                if isProtected {
+                    Text("デフォルト")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+                Text("\(entryCount)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct CategorySettingsRow: View {
+    var category: CategoryModel
+    var entryCount: Int
+    var isProtected: Bool
+    var onSelect: () -> Void
+    var onMoveUp: () -> Void
+    var onMoveDown: () -> Void
+
+    var body: some View {
+        HStack {
+#if os(macOS)
+            VStack(spacing: 2) {
+                Button(action: onMoveUp) {
+                    Image(systemName: "chevron.up")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+
+                Button(action: onMoveDown) {
+                    Image(systemName: "chevron.down")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.trailing, 8)
+#endif
+            CategoryRowView(
+                category: category,
+                entryCount: entryCount,
+                isProtected: isProtected,
+                onSelect: onSelect
+            )
+        }
+    }
+}
+
+private struct CategorySettingsListView: View {
+    var categories: [CategoryModel]
+    var entryCountByID: [UUID: Int]
+    var isProtected: (CategoryModel) -> Bool
+    var onSelect: (CategoryModel) -> Void
+    var onMoveUp: (CategoryModel) -> Void
+    var onMoveDown: (CategoryModel) -> Void
+    var onMove: (IndexSet, Int) -> Void
+    var onAdd: () -> Void
+    var onBackup: () -> Void
+    var onRestore: () -> Void
+    var onFixID: () -> Void
+    var onDedupCategories: () -> Void
+    var onSeedDummy: () -> Void
+    var onRequestDelete: (CategoryModel) -> Void
+    var onExportFile: () -> Void = {}
+    var onImportFile: () -> Void = {}
+    var onWorldExport: () -> Void = {}
+    var onWorldImport: () -> Void = {}
+    var onWorldDownload: () -> Void = {}
+    var initialEntryLimit: Int = 20
+    var onChangeInitialEntryLimit: (Int) -> Void = { _ in }
+
+    var body: some View {
+        HStack {
+            List {
+                Section("表示設定") {
+                    let limitBinding = Binding<Int>(
+                        get: { initialEntryLimit },
+                        set: { onChangeInitialEntryLimit($0) }
+                    )
+                    Stepper(value: limitBinding, in: 5...200, step: 5) {
+                        HStack {
+                            Text("初期表示件数")
+                            Spacer()
+                            Text("\(initialEntryLimit)件")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("年表/一覧の初期表示件数です。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("カテゴリー設定") {
+                    ForEach(categories) { category in
+                        let protected = isProtected(category)
+                        CategorySettingsRow(
+                            category: category,
+                            entryCount: entryCountByID[category.id] ?? 0,
+                            isProtected: protected,
+                            onSelect: { onSelect(category) },
+                            onMoveUp: { onMoveUp(category) },
+                            onMoveDown: { onMoveDown(category) }
+                        )
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            if !protected {
+                                Button(role: .destructive) {
+                                    onRequestDelete(category)
+                                } label: {
+                                    Text("削除")
+                                }
+                            }
+                        }
+                    }
+#if os(iOS)
+                    .onMove(perform: onMove)
+#endif
+                    Button(action: onAdd) {
+                        Label("新規カテゴリー追加", systemImage: "plus")
+                    }
+                }
+
+                Section("データ管理") {
+                    Button(action: onBackup) {
+                        Label("今すぐバックアップ", systemImage: "externaldrive.badge.checkmark")
+                    }
+
+                    Button(action: onRestore) {
+                        Label("バックアップから復元", systemImage: "arrow.clockwise")
+                    }
+
+#if DEBUG
+                    Button(action: onFixID) {
+                        Label("ID重複を修正(臨時)", systemImage: "wand.and.stars")
+                    }
+
+                    Button(action: onDedupCategories) {
+                        Label("重複カテゴリを統合(臨時)", systemImage: "rectangle.3.offgrid.bubble.left")
+                    }
+#endif
+
+#if DEBUG
+                    Button(action: onWorldExport) {
+                        Label("世の中の出来事を書き出し", systemImage: "globe.asia.australia.fill")
+                    }
+#endif
+
+                    Button(action: onWorldImport) {
+                        Label("世の中の出来事を取り込み", systemImage: "globe.asia.australia")
+                    }
+
+                    Button(action: onWorldDownload) {
+                        Label("世の中の出来事を最新ダウンロード", systemImage: "arrow.down.circle")
+                    }
+
+                    Button(action: onExportFile) {
+                        Label("ファイルに書き出し", systemImage: "square.and.arrow.up")
+                    }
+
+                    Button(action: onImportFile) {
+                        Label("ファイルから取り込み", systemImage: "square.and.arrow.down")
+                    }
+#if DEBUG
+                    Button(action: onSeedDummy) {
+                        Label("スクショ用ダミーデータ投入", systemImage: "sparkles")
+                    }
+#endif
+                }
+            }
+            .font(.title3)
+            .frame(maxWidth: 400)
+            .padding(.vertical, 8)
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct AuditLogShareView: View {
+    var text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .font(.footnote)
+                    .textSelection(.enabled)
+                    .padding()
+            }
+            .navigationTitle("監査ログ")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("閉じる") { dismiss() }
+                }
+#if os(iOS)
+                ToolbarItem(placement: .secondaryAction) {
+                    ShareLink(item: text) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+#endif
+            }
+        }
+    }
+}
+
+private struct NewCategorySheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var color = Color.accentColor
+    @State private var fieldName = ""
+    @State private var fieldType: FieldType = .text
+    @State private var customFields: [FieldDefinitionModel] = []
+
+    var onSave: (CategoryModel) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                #if os(macOS)
+                ScrollView {
+                    newCategoryForm
+                        .scrollDisabled(true)
+                        .padding(20)
+                        .frame(maxWidth: 720)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                #else
+                newCategoryForm
+                #endif
+            }
+            .navigationTitle("カテゴリー作成")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") {
+                        dismiss()
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        let newCategory = DefaultCategoryFactory.makeCustomCategory(name: name, color: color, customFields: customFields)
+                        onSave(newCategory)
+                        dismiss()
+                    }
+                    .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+    }
+
+    private var newCategoryForm: some View {
+        Form {
+            Section("カテゴリー情報") {
+                TextField("カテゴリー名", text: $name)
+                ColorPicker("カテゴリー背景色", selection: $color, supportsOpacity: false)
+            }
+
+            Section("追加フィールド") {
+                HStack {
+                    TextField("フィールド名", text: $fieldName)
+                    Picker("種類", selection: $fieldType) {
+                        ForEach(FieldType.customCases) { type in
+                            Text(type.displayName).tag(type)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    Button("追加") {
+                        guard !fieldName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                        customFields.append(
+                            FieldDefinitionModel(
+                                name: fieldName,
+                                type: fieldType,
+                                orderIndex: customFields.count
+                            )
+                        )
+                        fieldName = ""
+                        fieldType = .text
+                    }
+                }
+
+                List {
+                    ForEach(customFields) { field in
+                        HStack {
+                            Text(field.name)
+                            Spacer()
+                            Text(field.type.displayName)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .onDelete { offsets in
+                        customFields.remove(atOffsets: offsets)
+                        for (index, field) in customFields.enumerated() {
+                            field.orderIndex = index
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .frame(minHeight: 200, maxHeight: 320)
+            }
+        }
+    }
+}
+
+private struct CategoryEditorView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Bindable var category: CategoryModel
+    var onDelete: () -> Void
+    var onDone: () -> Void
+
+    @State private var newFieldName = ""
+    @State private var newFieldType: FieldType = .text
+
+    var body: some View {
+        Group {
+            #if os(macOS)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(category.name)
+                        .font(.title2)
+                        .fontWeight(.semibold)
+                    editorForm
+                }
+                .scrollDisabled(true)
+                .padding(20)
+                .frame(maxWidth: 720, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .safeAreaInset(edge: .bottom) {
+                if !category.isDefault {
+                    VStack(spacing: 8) {
+                        Divider()
+                        HStack {
+                            Button("カテゴリー削除") {
+                                onDelete()
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                            Spacer()
+                            Button("完了") {
+                                onDone()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    VStack(spacing: 8) {
+                        Divider()
+                        HStack {
+                            Text("デフォルトカテゴリーは編集できません。")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("完了") {
+                                onDone()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 10)
+                }
+            }
+            #else
+            editorForm
+                .navigationTitle(category.name)
+            #endif
+        }
+    }
+
+    private var editorForm: some View {
+#if os(macOS)
+        macEditorForm
+#else
+        Form {
+            Section {
+                HStack {
+                    Text("カテゴリー情報")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                TextField("カテゴリー名", text: $category.name)
+                    .disabled(category.isDefault)
+                ColorPicker(
+                    "カテゴリー背景色",
+                    selection: Binding(get: { category.color }, set: { category.setColor($0) }),
+                    supportsOpacity: false
+                )
+                .disabled(false)
+            }
+            Divider()
+
+            Section {
+                HStack {
+                    Text("フィールド一覧")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                List {
+                    ForEach(category.orderedFields()) { field in
+                        CategoryFieldRow(field: field, isDefaultCategory: category.isDefault)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    }
+                    .onDelete { offsets in
+                        let ordered = category.orderedFields()
+                        let deletable = offsets.compactMap { ordered[$0] }.filter { !$0.isStandard }
+                        var current = category.fields ?? []
+                        deletable.forEach { field in
+                            if let index = current.firstIndex(where: { $0.id == field.id }) {
+                                current.remove(at: index)
+                            }
+                            modelContext.delete(field)
+                        }
+                        category.fields = current
+                        resetFieldOrder()
+                    }
+                    .onMove { source, destination in
+                        var ordered = category.orderedFields()
+                        ordered.move(fromOffsets: source, toOffset: destination)
+                        for (index, field) in ordered.enumerated() {
+                            field.orderIndex = index
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .frame(minHeight: 240, maxHeight: 420)
+            }
+            Divider()
+
+            Section {
+                HStack {
+                    Text("フィールド追加")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                TextField("", text: $newFieldName, prompt: Text("フィールド名"))
+                Picker("", selection: $newFieldType) {
+                    ForEach(FieldType.customCases) { type in
+                        Text(type.displayName).tag(type)
+                    }
+                }
+                .pickerStyle(.menu)
+                Button("追加") {
+                    guard !newFieldName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                    let orderIndex = category.orderedFields().count
+                    var current = category.fields ?? []
+                    current.append(
+                        FieldDefinitionModel(
+                            name: newFieldName,
+                            type: newFieldType,
+                            orderIndex: orderIndex
+                        )
+                    )
+                    category.fields = current
+                    newFieldName = ""
+                    newFieldType = .text
+                }
+            }
+            Divider()
+
+            Section {
+                HStack {
+                    Text("一覧に表示する項目")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                ForEach(category.orderedFields()) { field in
+                    Button {
+                        toggleDisplayField(field)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isDisplayField(field) ? "checkmark.square" : "square")
+                                .foregroundStyle(isDisplayField(field) ? Color.accentColor : .secondary)
+                            Text(field.name)
+                            Spacer()
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Divider()
+
+            Section {
+                if !category.isDefault {
+                    HStack {
+                        Spacer()
+                        Button("カテゴリー削除", role: .destructive) {
+                            onDelete()
+                        }
+                        Spacer()
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    Text("デフォルトカテゴリーは編集できません。")
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .toolbar {
+#if os(iOS)
+            ToolbarItem(placement: .primaryAction) {
+                EditButton()
+            }
+#endif
+        }
+#endif
+    }
+
+    #if os(macOS)
+    private var macEditorForm: some View {
+        let labelWidth: CGFloat = 120
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("カテゴリー情報")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text("カテゴリー名")
+                    .frame(width: labelWidth, alignment: .leading)
+                TextField("", text: $category.name)
+                    .disabled(category.isDefault)
+            }
+
+            HStack(alignment: .center, spacing: 12) {
+                Text("カテゴリー背景色")
+                    .frame(width: labelWidth, alignment: .leading)
+                ColorPicker(
+                    "",
+                    selection: Binding(get: { category.color }, set: { category.setColor($0) }),
+                    supportsOpacity: false
+                )
+                .labelsHidden()
+                .disabled(false)
+                Spacer()
+            }
+
+            Divider()
+
+            HStack(alignment: .top, spacing: 12) {
+                Text("フィールド一覧")
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .frame(width: labelWidth, alignment: .leading)
+                Spacer()
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                Text("")
+                    .frame(width: labelWidth, alignment: .leading)
+                List {
+                    ForEach(category.orderedFields()) { field in
+                        CategoryFieldRow(field: field, isDefaultCategory: category.isDefault)
+                            .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    }
+                    .onDelete { offsets in
+                        guard !category.isDefault else { return }
+                        let ordered = category.orderedFields()
+                        let deletable = offsets.compactMap { ordered[$0] }.filter { !$0.isStandard }
+                        var current = category.fields ?? []
+                        deletable.forEach { field in
+                            if let index = current.firstIndex(where: { $0.id == field.id }) {
+                                current.remove(at: index)
+                            }
+                            modelContext.delete(field)
+                        }
+                        category.fields = current
+                        resetFieldOrder()
+                    }
+                    .onMove { source, destination in
+                        var ordered = category.orderedFields()
+                        ordered.move(fromOffsets: source, toOffset: destination)
+                        for (index, field) in ordered.enumerated() {
+                            field.orderIndex = index
+                        }
+                    }
+                }
+                .listStyle(.plain)
+                .frame(minHeight: 240, maxHeight: 360)
+            }
+
+            Divider()
+
+            HStack(alignment: .top, spacing: 12) {
+                Text("フィールド追加")
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .frame(width: labelWidth, alignment: .leading)
+                Spacer()
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                Text("")
+                    .frame(width: labelWidth, alignment: .leading)
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("", text: $newFieldName, prompt: Text("フィールド名"))
+                    Picker("", selection: $newFieldType) {
+                        ForEach(FieldType.customCases) { type in
+                            Text(type.displayName).tag(type)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    Button("追加") {
+                        guard !newFieldName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                        let orderIndex = category.orderedFields().count
+                        var current = category.fields ?? []
+                        current.append(
+                            FieldDefinitionModel(
+                                name: newFieldName,
+                                type: newFieldType,
+                                orderIndex: orderIndex
+                            )
+                        )
+                        category.fields = current
+                        newFieldName = ""
+                        newFieldType = .text
+                    }
+                }
+            }
+
+            Divider()
+
+            HStack(alignment: .top, spacing: 12) {
+                Text("一覧に表示する項目")
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .frame(width: labelWidth, alignment: .leading)
+                Spacer()
+            }
+
+            HStack(alignment: .top, spacing: 12) {
+                Text("")
+                    .frame(width: labelWidth, alignment: .leading)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(category.orderedFields()) { field in
+                        Button {
+                            toggleDisplayField(field)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: isDisplayField(field) ? "checkmark.square" : "square")
+                                    .foregroundStyle(isDisplayField(field) ? Color.accentColor : .secondary)
+                                Text(field.name)
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+        }
+    }
+    #endif
+
+    private func resetFieldOrder() {
+        let ordered = category.orderedFields()
+        for (index, field) in ordered.enumerated() {
+            field.orderIndex = index
+        }
+        category.fields = ordered
+    }
+
+    private func isDisplayField(_ field: FieldDefinitionModel) -> Bool {
+        category.displayFieldIDs().contains(field.id)
+    }
+
+    private func toggleDisplayField(_ field: FieldDefinitionModel) {
+        var ids = category.displayFieldIDs()
+        if let index = ids.firstIndex(of: field.id) {
+            ids.remove(at: index)
+        } else {
+            ids.append(field.id)
+        }
+        category.setDisplayFieldIDs(ids)
+    }
+}
+
+private struct CategoryFieldRow: View {
+    @Bindable var field: FieldDefinitionModel
+    var isDefaultCategory: Bool
+
+    var body: some View {
+        HStack {
+            TextField(field.name, text: $field.name)
+                .textFieldStyle(.plain)
+                .disabled(field.isStandard)
+            Spacer()
+            Picker("", selection: Binding(get: { field.type }, set: { field.typeRaw = $0.rawValue })) {
+                ForEach(FieldType.customCases) { type in
+                    Text(type.displayName).tag(type)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .disabled(field.isStandard)
+            requiredToggle
+            if field.isStandard {
+                Text("標準")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .deleteDisabled(field.isStandard)
+    }
+
+    @ViewBuilder
+    private var requiredToggle: some View {
+#if os(iOS)
+        Button {
+            field.isRequired.toggle()
+        } label: {
+            Image(systemName: field.isRequired ? "checkmark.square" : "square")
+                .foregroundStyle(field.isRequired ? Color.accentColor : .secondary)
+        }
+        .buttonStyle(.plain)
+        .disabled(field.isStandard)
+#else
+        Toggle("", isOn: $field.isRequired)
+            .labelsHidden()
+            .toggleStyle(.checkbox)
+            .disabled(field.isStandard)
+#endif
+    }
+}
+
+private struct HistoryPhotoCarousel: View {
+    var photoData: [Data]
+    @Binding var selection: Int
+
+    var body: some View {
+#if os(iOS)
+        TabView(selection: $selection) {
+            ForEach(Array(photoData.enumerated()), id: \.offset) { index, data in
+                if let image = cachedUIImage(from: data, maxPixelSize: ImageDecode.cardMaxPixel, kind: "card") {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                        .tag(index)
+                }
+            }
+        }
+        .tabViewStyle(.page)
+        .onAppear {
+            if selection >= photoData.count {
+                selection = 0
+            }
+        }
+#else
+        TabView(selection: $selection) {
+            ForEach(Array(photoData.enumerated()), id: \.offset) { index, data in
+                if let image = cachedNSImage(from: data, maxPixelSize: ImageDecode.cardMaxPixel, kind: "card") {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                        .tag(index)
+                }
+            }
+        }
+        .tabViewStyle(.automatic)
+        .onAppear {
+            if selection >= photoData.count {
+                selection = 0
+            }
+        }
+#endif
+    }
+}
+
+private struct SinglePhotoView: View {
+    var data: Data
+
+    var body: some View {
+#if os(iOS)
+        if let image = cachedUIImage(from: data, maxPixelSize: ImageDecode.cardMaxPixel, kind: "card") {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+        }
+#else
+        if let image = cachedNSImage(from: data, maxPixelSize: ImageDecode.cardMaxPixel, kind: "card") {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+        }
+#endif
+    }
+}
+
+private struct HistoryPreviewView: View {
+    @Environment(\.dismiss) private var dismiss
+    var entry: HistoryEntryModel
+
+    @State private var showingPhotoDetail = false
+    @State private var selectedPhotoIndex = 0
+#if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+#endif
+
+    var body: some View {
+        ZStack {
+#if os(iOS)
+            if horizontalSizeClass == .compact {
+                GeometryReader { proxy in
+                    ScrollView {
+                        previewContent
+                            .padding(.vertical, 16)
+                            .frame(width: proxy.size.width * 0.96)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                    }
+                }
+            } else {
+                ScrollView {
+                    previewContent
+                        .padding()
+                }
+            }
+#else
+            ScrollView {
+                previewContent
+                    .padding()
+            }
+#endif
+            if showingPhotoDetail {
+                ZStack {
+                    Color.clear
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { showingPhotoDetail = false }
+                    PhotoDetailOverlayContent(
+                        photoData: entry.photoDataList(),
+                        selectedIndex: $selectedPhotoIndex
+                    )
+                    .padding(12)
+                }
+            }
+        }
+        .navigationTitle("")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("閉じる") { dismiss() }
+            }
+        }
+    }
+
+    private var previewContent: some View {
+        let photoData = entry.photoDataList()
+
+        return VStack(alignment: .leading, spacing: 26) {
+            Group {
+                if !photoData.isEmpty {
+                    PreviewPhotoMosaic(
+                        photoData: photoData,
+                        selectedIndex: $selectedPhotoIndex,
+                        showingDetail: $showingPhotoDetail
+                    )
+                } else {
+                    RoundedRectangle(cornerRadius: 28)
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color.secondary.opacity(0.12),
+                                    Color.secondary.opacity(0.04)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .overlay(
+                            Image(systemName: "photo.on.rectangle.angled")
+                                .font(.system(size: 46, weight: .medium))
+                                .foregroundStyle(.secondary.opacity(0.5))
+                        )
+                        .frame(height: 220)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 6)
+
+            VStack(alignment: .leading, spacing: 14) {
+                if let category = entry.category {
+                    Text(category.name)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(entry.primaryText(category: entry.category))
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+
+                Text(entry.dateRangeText())
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                HistoryDetailListView(entry: entry)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 24)
+                    .fill(previewBackgroundColor.opacity(0.96))
+                    .shadow(color: .black.opacity(0.08), radius: 18, x: 0, y: 10)
+            )
+        }
+    }
+
+    private var previewBackgroundColor: Color {
+#if os(macOS)
+        return Color(nsColor: NSColor.windowBackgroundColor)
+#else
+        return Color(uiColor: UIColor.systemBackground)
+#endif
+    }
+
+}
+
+private struct PreviewPhotoMosaic: View {
+    var photoData: [Data]
+    @Binding var selectedIndex: Int
+    @Binding var showingDetail: Bool
+    @State private var measuredWidth: CGFloat = 0
+
+    private struct TilePlacement: Identifiable {
+        let index: Int
+        let data: Data
+        let height: CGFloat
+
+        var id: Int { index }
+    }
+
+    private let spacing: CGFloat = 3
+
+    var body: some View {
+        GeometryReader { proxy in
+            let columnCount = resolvedColumnCount(for: proxy.size.width)
+            let columnWidth = ((proxy.size.width - (CGFloat(columnCount - 1) * spacing)) / CGFloat(columnCount)).rounded(.down)
+            let layout = masonryLayout(columnCount: columnCount, columnWidth: columnWidth)
+
+            HStack(alignment: .top, spacing: spacing) {
+                ForEach(Array(layout.columns.enumerated()), id: \.offset) { _, column in
+                    VStack(spacing: spacing) {
+                        ForEach(column) { item in
+                            mosaicTile(data: item.data, index: item.index, height: item.height)
+                        }
+                    }
+                }
+            }
+            .frame(height: layout.maxHeight, alignment: .top)
+            .onAppear {
+                updateMeasuredWidth(proxy.size.width)
+            }
+            .onChange(of: proxy.size.width) { _, newWidth in
+                updateMeasuredWidth(newWidth)
+            }
+        }
+        .frame(height: totalHeight(forWidth: measuredWidth > 0 ? measuredWidth : idealMosaicWidth))
+    }
+
+    private var idealMosaicWidth: CGFloat {
+#if os(iOS)
+        UIScreen.main.bounds.width * 0.92
+#else
+        900
+#endif
+    }
+
+    private func resolvedColumnCount(for width: CGFloat) -> Int {
+        if width >= 1200 { return 5 }
+        if width >= 900 { return 4 }
+        if width >= 640 { return 3 }
+        return 2
+    }
+
+    private func masonryLayout(columnCount: Int, columnWidth: CGFloat) -> (columns: [[TilePlacement]], maxHeight: CGFloat) {
+        guard columnCount > 0 else { return ([], 0) }
+
+        var columns = Array(repeating: [TilePlacement](), count: columnCount)
+        var columnHeights = Array(repeating: CGFloat.zero, count: columnCount)
+
+        for (index, data) in photoData.enumerated() {
+            let size = imagePixelSize(from: data)
+            let ratio = size.width > 0 ? (size.height / size.width) : 1
+            let rawHeight = max(120, columnWidth * ratio)
+            let height = min(rawHeight, columnWidth * 1.75)
+            let targetColumn = columnHeights.enumerated().min(by: { $0.element < $1.element })?.offset ?? 0
+            columns[targetColumn].append(TilePlacement(index: index, data: data, height: height))
+            columnHeights[targetColumn] += height + spacing
+        }
+
+        let maxHeight = max(0, (columnHeights.max() ?? 0) - spacing)
+        return (columns, maxHeight)
+    }
+
+    private func totalHeight(forWidth width: CGFloat) -> CGFloat {
+        let columns = resolvedColumnCount(for: width)
+        let columnWidth = max(1, (width - (CGFloat(columns - 1) * spacing)) / CGFloat(columns))
+        return masonryLayout(columnCount: columns, columnWidth: columnWidth).maxHeight
+    }
+
+    @ViewBuilder
+    private func mosaicTile(data: Data, index: Int, height: CGFloat?) -> some View {
+        let tileHeight = height ?? 420
+
+        ZStack(alignment: .topTrailing) {
+#if os(iOS)
+            if let image = cachedUIImage(from: data, maxPixelSize: 1600, kind: "preview-mosaic") {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+#else
+            if let image = cachedNSImage(from: data, maxPixelSize: 1600, kind: "preview-mosaic") {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+#endif
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: tileHeight)
+        .overlay {
+            if index == selectedIndex {
+                Rectangle()
+                    .stroke(Color.white.opacity(0.9), lineWidth: 2)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selectedIndex = index
+            showingDetail = true
+        }
+    }
+
+    private func updateMeasuredWidth(_ width: CGFloat) {
+        let roundedWidth = width.rounded(.down)
+        guard roundedWidth > 0, roundedWidth != measuredWidth else { return }
+        measuredWidth = roundedWidth
+    }
+}
+
+#if os(macOS)
+private struct PreviewPhotoGrid: View {
+    var photoData: [Data]
+    @Binding var selectedIndex: Int
+    @Binding var showingDetail: Bool
+
+    private let columns = [GridItem(.adaptive(minimum: 180), spacing: 12)]
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 12) {
+            ForEach(Array(photoData.enumerated()), id: \.offset) { index, data in
+                if let image = cachedNSImage(from: data, maxPixelSize: 600, kind: "preview-grid") {
+                    Button {
+                        selectedIndex = index
+                        showingDetail = true
+                    } label: {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(height: 160)
+                            .frame(maxWidth: .infinity)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+private struct PreviewPhotoGridIOS: View {
+    var photoData: [Data]
+    @Binding var selectedIndex: Int
+    @Binding var showingDetail: Bool
+
+    private let columns = [GridItem(.adaptive(minimum: 140), spacing: 12)]
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 12) {
+            ForEach(Array(photoData.enumerated()), id: \.offset) { index, data in
+                if let image = cachedUIImage(from: data, maxPixelSize: 900, kind: "preview-grid") {
+                    Button {
+                        selectedIndex = index
+                        showingDetail = true
+                    } label: {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(height: 120)
+                            .frame(maxWidth: .infinity)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 12))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+}
+#endif
+
+private struct PhotoDetailOverlayContent: View {
+    var photoData: [Data]
+    @Binding var selectedIndex: Int
+
+    var body: some View {
+        if photoData.isEmpty {
+            Color.clear
+        } else {
+            photoContent
+        }
+    }
+
+    @ViewBuilder
+    private var photoContent: some View {
+#if os(iOS)
+        if let image = photoData[safe: selectedIndex].flatMap({ cachedUIImage(from: $0, maxPixelSize: 2400, kind: "preview-full") }) {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .contentShape(Rectangle())
+                .onTapGesture { }
+        }
+#else
+        if let image = photoData[safe: selectedIndex].flatMap({ cachedNSImage(from: $0, maxPixelSize: 2400, kind: "preview-full") }) {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .contentShape(Rectangle())
+                .onTapGesture { }
+        }
+#endif
+    }
+}
+
+private struct PreviewPhotoCarousel: View {
+    var photoData: [Data]
+    @Binding var selectedIndex: Int
+    @Binding var showingDetail: Bool
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ZStack {
+                if let data = photoData[safe: selectedIndex] {
+                    previewImageView(for: data)
+                        .onTapGesture {
+                            showingDetail = true
+                        }
+                }
+
+                HStack {
+                    Button {
+                        move(-1)
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(Color.black.opacity(0.45))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(photoData.count > 1 ? 1 : 0)
+
+                    Spacer()
+
+                    Button {
+                        move(1)
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 32, height: 32)
+                            .background(Color.black.opacity(0.45))
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(photoData.count > 1 ? 1 : 0)
+                }
+                .padding(.horizontal, 12)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 20)
+                    .onEnded { value in
+                        if value.translation.width < -30 {
+                            move(1)
+                        } else if value.translation.width > 30 {
+                            move(-1)
+                        }
+                    }
+            )
+
+            if photoData.count > 1 {
+                HStack(spacing: 6) {
+                    ForEach(photoData.indices, id: \.self) { dotIndex in
+                        Circle()
+                            .fill(dotIndex == selectedIndex ? Color.white : Color.white.opacity(0.4))
+                            .frame(width: 6, height: 6)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.25))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.white, lineWidth: 1.5)
+                )
+                .padding(.bottom, 2)
+            }
+        }
+        .onAppear {
+            if selectedIndex >= photoData.count {
+                selectedIndex = 0
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func previewImageView(for data: Data) -> some View {
+#if os(iOS)
+        if let image = cachedUIImage(from: data, maxPixelSize: 1600, kind: "preview-carousel") {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Color.clear
+        }
+#else
+        if let image = cachedNSImage(from: data, maxPixelSize: 1600, kind: "preview-carousel") {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            Color.clear
+        }
+#endif
+    }
+
+    private func move(_ delta: Int) {
+        guard !photoData.isEmpty else { return }
+        let next = (selectedIndex + delta + photoData.count) % photoData.count
+        selectedIndex = next
+    }
+}
+
+private struct PhotoCropSheet: View {
+    var data: Data
+    var onCancel: () -> Void
+    var onSave: (Data) -> Void
+
+    @State private var scale: CGFloat = 1
+    @State private var lastScale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+    @State private var imageSize: CGSize = .zero
+    @State private var baseImageSize: CGSize = .zero
+    @State private var rotationDegrees: Int = 0
+
+    private let frameSize = CGSize(width: 360, height: 245)
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                ZStack {
+                    cropImageView
+                }
+                .frame(width: frameSize.width, height: frameSize.height)
+                .clipShape(RoundedRectangle(cornerRadius: 16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(Color.white, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+                .gesture(dragGesture.simultaneously(with: magnificationGesture))
+
+                HStack(spacing: 16) {
+                    Button("左回転") {
+                        rotationDegrees = (rotationDegrees + 270) % 360
+                        updateImageSizeForRotation(resetTransforms: true)
+                    }
+                    Button("右回転") {
+                        rotationDegrees = (rotationDegrees + 90) % 360
+                        updateImageSizeForRotation(resetTransforms: true)
+                    }
+                }
+
+                Text("拡大縮小・位置調整")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(20)
+            .onAppear {
+                baseImageSize = normalizedImageSize(from: data)
+                updateImageSizeForRotation(resetTransforms: true)
+            }
+            .navigationTitle("トリミング")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("キャンセル") { onCancel() }
+                }
+                ToolbarItem(placement: .secondaryAction) {
+                    Button("リセット") {
+                        scale = 1
+                        lastScale = 1
+                        offset = .zero
+                        lastOffset = .zero
+                        rotationDegrees = 0
+                        updateImageSizeForRotation(resetTransforms: true)
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        if let cropped = cropImageData(data, scale: scale, offset: offset, frameSize: frameSize, rotationDegrees: rotationDegrees) {
+                            onSave(cropped)
+                        } else {
+                            onSave(data)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var cropImageView: some View {
+#if os(iOS)
+        if let image = makeRotatedUIImage(from: data, maxPixelSize: 2400, rotationDegrees: rotationDegrees) {
+            Image(uiImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: frameSize.width, height: frameSize.height)
+                .scaleEffect(scale)
+                .offset(offset)
+        }
+#else
+        if let image = makeRotatedNSImage(from: data, maxPixelSize: 2400, rotationDegrees: rotationDegrees) {
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: frameSize.width, height: frameSize.height)
+                .scaleEffect(scale)
+                .offset(offset)
+        }
+#endif
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture()
+            .onChanged { value in
+                offset = CGSize(width: lastOffset.width + value.translation.width,
+                                height: lastOffset.height + value.translation.height)
+                clampOffset()
+            }
+            .onEnded { _ in
+                lastOffset = offset
+            }
+    }
+
+    private var magnificationGesture: some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                scale = max(1, min(lastScale * value, 5))
+                clampOffset()
+            }
+            .onEnded { _ in
+                lastScale = scale
+            }
+    }
+
+    private func updateImageSizeForRotation(resetTransforms: Bool) {
+        if rotationDegrees == 90 || rotationDegrees == 270 {
+            imageSize = CGSize(width: baseImageSize.height, height: baseImageSize.width)
+        } else {
+            imageSize = baseImageSize
+        }
+        if resetTransforms {
+            scale = 1
+            lastScale = 1
+            offset = .zero
+            lastOffset = .zero
+        }
+        clampOffset()
+    }
+
+#if os(iOS)
+    private func makeRotatedUIImage(from data: Data, maxPixelSize: Int, rotationDegrees: Int) -> UIImage? {
+        guard let cgImage = normalizedCGImage(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        let rotated = rotateImageIfNeeded(cgImage, degrees: rotationDegrees) ?? cgImage
+        return UIImage(cgImage: rotated)
+    }
+#else
+    private func makeRotatedNSImage(from data: Data, maxPixelSize: Int, rotationDegrees: Int) -> NSImage? {
+        guard let cgImage = normalizedCGImage(from: data, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        let rotated = rotateImageIfNeeded(cgImage, degrees: rotationDegrees) ?? cgImage
+        let size = CGSize(width: rotated.width, height: rotated.height)
+        return NSImage(cgImage: rotated, size: size)
+    }
+#endif
+
+    private func clampOffset() {
+        guard imageSize.width > 0, imageSize.height > 0 else { return }
+        let baseScale = max(frameSize.width / imageSize.width, frameSize.height / imageSize.height)
+        let totalScale = baseScale * scale
+        let displayWidth = imageSize.width * totalScale
+        let displayHeight = imageSize.height * totalScale
+        let maxX = max(0, (displayWidth - frameSize.width) / 2)
+        let maxY = max(0, (displayHeight - frameSize.height) / 2)
+        offset.width = min(max(offset.width, -maxX), maxX)
+        offset.height = min(max(offset.height, -maxY), maxY)
+    }
+}
+
+private extension Array {
+    subscript(safe index: Index) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}
+
+private func imagePixelSize(from data: Data) -> CGSize {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+          let width = properties[kCGImagePropertyPixelWidth] as? CGFloat,
+          let height = properties[kCGImagePropertyPixelHeight] as? CGFloat else {
+        return .zero
+    }
+    return CGSize(width: width, height: height)
+}
+
+private func normalizedCGImage(from data: Data, maxPixelSize: Int) -> CGImage? {
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    let options: [CFString: Any] = [
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+    ]
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+}
+
+private func normalizedImageSize(from data: Data) -> CGSize {
+    guard let cgImage = normalizedCGImage(from: data, maxPixelSize: 4000) else { return .zero }
+    return CGSize(width: cgImage.width, height: cgImage.height)
+}
+
+private func cropImageData(_ data: Data, scale: CGFloat, offset: CGSize, frameSize: CGSize, rotationDegrees: Int) -> Data? {
+    guard let cgImage = normalizedCGImage(from: data, maxPixelSize: 5000) else {
+        return nil
+    }
+
+    let resolvedImage = rotateImageIfNeeded(cgImage, degrees: rotationDegrees) ?? cgImage
+    let imageSize = CGSize(width: resolvedImage.width, height: resolvedImage.height)
+    let baseScale = max(frameSize.width / imageSize.width, frameSize.height / imageSize.height)
+    let totalScale = baseScale * scale
+    let cropSize = CGSize(width: frameSize.width / totalScale, height: frameSize.height / totalScale)
+    var origin = CGPoint(
+        x: (imageSize.width - cropSize.width) / 2 - offset.width / totalScale,
+        y: (imageSize.height - cropSize.height) / 2 - offset.height / totalScale
+    )
+    origin.x = min(max(origin.x, 0), max(0, imageSize.width - cropSize.width))
+    origin.y = min(max(origin.y, 0), max(0, imageSize.height - cropSize.height))
+
+    let rect = CGRect(origin: origin, size: cropSize).integral
+    guard let cropped = resolvedImage.cropping(to: rect) else { return nil }
+
+    let output = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else {
+        return nil
+    }
+    let options: [CFString: Any] = [
+        kCGImageDestinationLossyCompressionQuality: ImageDecode.storageQuality
+    ]
+    CGImageDestinationAddImage(destination, cropped, options as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return output as Data
+}
+
+private func rotateImageIfNeeded(_ image: CGImage, degrees: Int) -> CGImage? {
+    let normalized = ((degrees % 360) + 360) % 360
+    guard normalized != 0 else { return image }
+    let radians = CGFloat(normalized) * .pi / 180
+    let width = CGFloat(image.width)
+    let height = CGFloat(image.height)
+    let rotatedSize = (normalized == 90 || normalized == 270)
+        ? CGSize(width: height, height: width)
+        : CGSize(width: width, height: height)
+    let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+    guard let context = CGContext(
+        data: nil,
+        width: Int(rotatedSize.width),
+        height: Int(rotatedSize.height),
+        bitsPerComponent: image.bitsPerComponent,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: image.bitmapInfo.rawValue
+    ) else {
+        return nil
+    }
+
+    context.translateBy(x: rotatedSize.width / 2, y: rotatedSize.height / 2)
+    context.rotate(by: radians)
+    context.scaleBy(x: 1, y: -1)
+    let drawRect = CGRect(x: -width / 2, y: -height / 2, width: width, height: height)
+    context.draw(image, in: drawRect)
+    return context.makeImage()
+}
+
+private struct HistoryDetailListView: View {
+    var entry: HistoryEntryModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(allDetails(), id: \.self) { detail in
+                Text(detail)
+                    .font(.body)
+            }
+        }
+    }
+
+    private func allDetails() -> [String] {
+        let hiddenStandardKeys: Set<StandardFieldKey> = [
+            .startDate,
+            .endDate,
+            .url,
+            .comment,
+            .photos,
+            .active
+        ]
+        var items: [String] = []
+        let category = entry.category
+        if let category {
+            for field in category.orderedFields() {
+                if let key = field.standardKey, hiddenStandardKeys.contains(key) {
+                    continue
+                }
+                if let value = displayValue(for: field, entry: entry), !value.isEmpty {
+                    items.append("\(field.name)：\(value)")
+                }
+            }
+        }
+        return items
+    }
+}
+
+private func dedupeCategoriesNow(categories: [CategoryModel], modelContext: ModelContext) -> Int {
+    var removed = 0
+
+    // 1) Deduplicate by identical IDs (CloudKit duplication with same id).
+    let idGrouped = Dictionary(grouping: categories, by: { $0.id })
+    for (id, items) in idGrouped where items.count > 1 {
+        func score(_ category: CategoryModel) -> Int {
+            (category.entries?.count ?? 0) + (category.fields?.count ?? 0)
+        }
+        guard let keep = items.max(by: { score($0) < score($1) }) else { continue }
+
+        for item in items where item.id == id && item !== keep {
+            mergeFieldsForDedup(into: keep, from: item)
+            let reassign = item.entries ?? []
+            reassign.forEach { entry in
+                entry.category = keep
+                entry.updateCategorySnapshot(category: keep)
+            }
+            modelContext.delete(item)
+            removed += 1
+        }
+        sanitizeCategoryFieldsForDedup(keep)
+    }
+
+    // 2) Deduplicate by defaultKey for default categories.
+    let defaultCategories = categories.filter { $0.defaultKey != nil }
+    let defaultGrouped = Dictionary(grouping: defaultCategories) { category in
+        category.defaultKey ?? ""
+    }
+
+    for (key, items) in defaultGrouped where items.count > 1 && !key.isEmpty {
+        guard let keep = items.max(by: { (lhs, rhs) in
+            let leftScore = (lhs.isDefault ? 1 : 0, lhs.entries?.count ?? 0, lhs.fields?.count ?? 0)
+            let rightScore = (rhs.isDefault ? 1 : 0, rhs.entries?.count ?? 0, rhs.fields?.count ?? 0)
+            return leftScore < rightScore
+        }) else { continue }
+
+        let keepOrder = items.map { $0.orderIndex }.min() ?? keep.orderIndex
+        keep.orderIndex = keepOrder
+
+        for item in items where item.id != keep.id {
+            mergeFieldsForDedup(into: keep, from: item)
+            let reassign = item.entries ?? []
+            reassign.forEach { entry in
+                entry.category = keep
+                entry.updateCategorySnapshot(category: keep)
+            }
+            modelContext.delete(item)
+            removed += 1
+        }
+        sanitizeCategoryFieldsForDedup(keep)
+    }
+
+    // 3) Deduplicate by name for custom categories.
+    let customCategories = categories.filter { $0.defaultKey == nil }
+    let grouped = Dictionary(grouping: customCategories) { category in
+        category.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    for (nameKey, items) in grouped where items.count > 1 && !nameKey.isEmpty {
+        guard let keep = items.max(by: { (lhs, rhs) in
+            (lhs.entries?.count ?? 0) < (rhs.entries?.count ?? 0)
+        }) else { continue }
+
+        let keepOrder = items.map { $0.orderIndex }.min() ?? keep.orderIndex
+        keep.orderIndex = keepOrder
+
+        for item in items where item.id != keep.id {
+            mergeFieldsForDedup(into: keep, from: item)
+            let reassign = item.entries ?? []
+            reassign.forEach { entry in
+                entry.category = keep
+                entry.updateCategorySnapshot(category: keep)
+            }
+            modelContext.delete(item)
+            removed += 1
+        }
+        sanitizeCategoryFieldsForDedup(keep)
+    }
+
+    if removed > 0 {
+        try? modelContext.save()
+    }
+    return removed
+}
+
+private func mergeFieldsForDedup(into target: CategoryModel, from source: CategoryModel) {
+    guard let sourceFields = source.fields, !sourceFields.isEmpty else { return }
+    var targetFields = target.fields ?? []
+
+    for field in sourceFields {
+        if field.isStandard {
+            if let key = field.standardKeyRaw,
+               targetFields.contains(where: { $0.standardKeyRaw == key }) {
+                continue
+            }
+        } else if targetFields.contains(where: { $0.name == field.name }) {
+            continue
+        }
+        let cloned = FieldDefinitionModel(
+            name: field.name,
+            type: field.type,
+            customTypeName: field.customTypeName,
+            standardKey: field.standardKey,
+            isStandard: field.isStandard,
+            isRequired: field.isRequired,
+            orderIndex: targetFields.count
+        )
+        targetFields.append(cloned)
+    }
+
+    target.fields = targetFields
+}
+
+private func sanitizeCategoryFieldsForDedup(_ category: CategoryModel) {
+    guard let fields = category.fields, !fields.isEmpty else { return }
+    var seenIDs = Set<UUID>()
+    var seenNames = Set<String>()
+    var seenStandardKeys = Set<String>()
+    var unique: [FieldDefinitionModel] = []
+    for field in fields {
+        if seenIDs.contains(field.id) { continue }
+        if field.isStandard, let key = field.standardKeyRaw {
+            if seenStandardKeys.contains(key) { continue }
+            seenStandardKeys.insert(key)
+        } else if seenNames.contains(field.name) {
+            continue
+        }
+        seenIDs.insert(field.id)
+        seenNames.insert(field.name)
+        unique.append(field)
+    }
+    if unique.count != fields.count {
+        category.fields = unique.sorted { $0.orderIndex < $1.orderIndex }
+    }
+}
+
+private struct HistoryEntryCard: View {
+    var title: String
+    var dateText: String
+    var details: [String]
+    var photoData: [Data]
+    var categoryName: String?
+    var categoryColor: Color?
+    var onEdit: () -> Void
+    var cardWidth: CGFloat? = nil
+    var showOnlyFirstPhoto: Bool = false
+    var isCompactCard: Bool = false
+
+    @State private var currentIndex = 0
+
+    var body: some View {
+        let imageHeight = cardWidth.map { $0 * 0.68 } ?? 260
+        let detailsHeight: CGFloat = 22
+        let visiblePhotos = showOnlyFirstPhoto ? Array(photoData.prefix(1)) : photoData
+        let resolvedWidth = cardWidth
+
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .topLeading) {
+                if showOnlyFirstPhoto, let first = visiblePhotos.first {
+                    SinglePhotoView(data: first)
+                        .frame(width: resolvedWidth, height: imageHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                } else {
+                    HistoryPhotoCarousel(photoData: visiblePhotos, selection: $currentIndex)
+                        .frame(width: resolvedWidth, height: imageHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                }
+
+                if let name = categoryName {
+                    Text(name)
+                        .font((isCompactCard ? Font.caption2 : Font.caption).weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, isCompactCard ? 8 : 10)
+                        .padding(.vertical, isCompactCard ? 4 : 6)
+                        .background((categoryColor ?? .gray).opacity(0.85))
+                        .clipShape(Capsule())
+                        .padding(isCompactCard ? 8 : 10)
+                }
+
+                if !showOnlyFirstPhoto, !photoData.isEmpty {
+                    ThumbnailStrip(photoData: photoData, currentIndex: currentIndex, availableWidth: cardWidth)
+                        .padding(.top, 44)
+                        .padding(.leading, 10)
+                }
+
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            onEdit()
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 28, height: 28)
+                                .background(Color(red: 0.05, green: 0.43, blue: 0.99))
+                                .clipShape(Circle())
+                                .shadow(color: .black.opacity(0.15), radius: 3, x: 0, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(12)
+                    }
+                    Spacer()
+                }
+
+                VStack {
+                    Spacer()
+                    HStack {
+                        Text(dateText)
+                            .font((isCompactCard ? Font.caption : Font.subheadline).weight(.semibold))
+                            .foregroundStyle(.white)
+                            .shadow(radius: 2)
+                        Spacer()
+                    }
+                    .padding(isCompactCard ? 8 : 12)
+                }
+            }
+            .frame(height: imageHeight)
+
+            if !details.isEmpty {
+                Text(details.joined(separator: " "))
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else {
+                Color.clear
+                    .frame(height: detailsHeight)
+            }
+        }
+        .frame(width: cardWidth, height: imageHeight + detailsHeight + 8, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .clipped()
+    }
+}
+
+private struct ThumbnailStrip: View {
+    var photoData: [Data]
+    var currentIndex: Int
+    var availableWidth: CGFloat?
+
+    var body: some View {
+        let visibleWidth = availableWidth.map { min($0 * 0.6, 210) } ?? 210
+        let indices = thumbnailIndices()
+
+        HStack(spacing: -24) {
+            ForEach(indices, id: \.self) { index in
+                thumbnail(for: index)
+                    .zIndex(index == currentIndex ? 3 : (index < currentIndex ? 2 : 1))
+            }
+        }
+        .frame(width: visibleWidth, height: 44, alignment: .leading)
+    }
+
+    private func thumbnailIndices() -> [Int] {
+        guard !photoData.isEmpty else { return [] }
+        let left = max(currentIndex - 1, 0)
+        let right = min(currentIndex + 1, photoData.count - 1)
+        if left == right { return [left] }
+        if left == currentIndex { return [left, right] }
+        if right == currentIndex { return [left, right] }
+        return [left, currentIndex, right]
+    }
+
+    @ViewBuilder
+    private func thumbnail(for index: Int) -> some View {
+#if os(iOS)
+        if let image = cachedUIImage(from: photoData[index], maxPixelSize: ImageDecode.thumbMaxPixel, kind: "thumb") {
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 72, height: 44)
+                .clipped()
+                .cornerRadius(9)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .stroke(Color.white.opacity(0.95), lineWidth: 1.5)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 5, x: 0, y: 3)
+        }
+#else
+        if let image = cachedNSImage(from: photoData[index], maxPixelSize: ImageDecode.thumbMaxPixel, kind: "thumb") {
+            Image(nsImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 72, height: 44)
+                .clipped()
+                .cornerRadius(9)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9)
+                        .stroke(Color.white.opacity(0.95), lineWidth: 1.5)
+                )
+                .shadow(color: .black.opacity(0.18), radius: 5, x: 0, y: 3)
+        }
+#endif
+    }
+}
+
+private struct HistoryTextCard: View {
+    var title: String
+    var dateText: String
+    var details: [String]
+    var onEdit: () -> Void
+    var cardWidth: CGFloat? = nil
+
+    var body: some View {
+        let imageHeight = cardWidth.map { $0 * 0.68 } ?? 160
+        let detailsHeight: CGFloat = 22
+        let resolvedWidth = cardWidth
+
+        VStack(alignment: .leading, spacing: 8) {
+            ZStack(alignment: .bottomLeading) {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color.secondary.opacity(0.15))
+                    .frame(width: resolvedWidth, height: imageHeight)
+
+                VStack {
+                    HStack {
+                        Spacer()
+                        editButton
+                            .padding(12)
+                    }
+                    Spacer()
+                }
+
+                Text(dateText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(12)
+            }
+            .frame(height: imageHeight)
+            Color.clear
+                .frame(height: detailsHeight)
+        }
+        .frame(width: cardWidth, height: imageHeight + detailsHeight + 8, alignment: .topLeading)
+        .contentShape(Rectangle())
+        .clipped()
+    }
+
+    private var editButton: some View {
+        Button {
+            onEdit()
+        } label: {
+            Image(systemName: "pencil")
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(Color(red: 0.05, green: 0.43, blue: 0.99))
+                .clipShape(Circle())
+                .shadow(color: .black.opacity(0.15), radius: 3, x: 0, y: 2)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private extension DateFormatter {
+    static let short: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        return formatter
+    }()
+}
+
+private extension NumberFormatter {
+    static let decimal: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        return formatter
+    }()
+}
+
+private struct EntryEditorView: View {
+    var title: String
+    var category: CategoryModel
+    @Bindable var entry: HistoryEntryModel
+    var onSave: (() -> Void)? = nil
+    var onCancel: (() -> Void)? = nil
+    @Query private var allEntries: [HistoryEntryModel]
+
+    #if os(iOS)
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    #endif
+    @State private var selectedPhotoData: [Data] = []
+    @State private var showingRequiredAlert = false
+    @State private var missingRequiredNames: [String] = []
+    @State private var showingFileImporter = false
+    @State private var editingPhotoIndex: Int?
+
+    private let numberFormatter: NumberFormatter = {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        return formatter
+    }()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Text("基本情報")
+                        .font(.headline)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 4)
+
+                    ForEach(category.orderedFields()) { field in
+                        fieldView(field)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 24)
+            }
+
+            if onSave != nil || onCancel != nil {
+                Divider()
+                HStack {
+                    if let onCancel {
+                        Button("キャンセル") {
+                            onCancel()
+                        }
+                    }
+                    Spacer()
+                    if let onSave {
+                        Button("保存") {
+                            let missing = missingRequiredFields()
+                            if missing.isEmpty {
+                                onSave()
+                            } else {
+                                missingRequiredNames = missing.map { $0.name }
+                                showingRequiredAlert = true
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+            }
+        }
+        .navigationTitle(title)
+#if os(macOS)
+        .frame(minWidth: 920, idealWidth: 1040, maxWidth: 1200, minHeight: 720)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+#endif
+        .onAppear {
+            entry.ensureValuesByNameBackfill(for: category)
+        }
+        .alert("必須項目が未入力です", isPresented: $showingRequiredAlert) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(missingRequiredNames.joined(separator: "\n"))
+        }
+        .sheet(isPresented: Binding(get: { editingPhotoIndex != nil }, set: { if !$0 { editingPhotoIndex = nil } })) {
+            if let index = editingPhotoIndex,
+               let data = selectedPhotoData[safe: index] {
+                PhotoCropSheet(
+                    data: data,
+                    onCancel: { editingPhotoIndex = nil },
+                    onSave: { cropped in
+                        replacePhoto(at: index, with: cropped)
+                        editingPhotoIndex = nil
+                    }
+                )
+            }
+        }
+        .onAppear {
+            let saved = entry.photoDataList()
+            if !saved.isEmpty {
+                selectedPhotoData = saved
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func fieldView(_ field: FieldDefinitionModel) -> some View {
+        switch field.standardKey {
+        case .startDate:
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("年月日不明", isOn: $entry.dateUnknown)
+                DatePicker(requiredLabel(for: field), selection: $entry.startDate, displayedComponents: .date)
+                    .disabled(entry.dateUnknown)
+            }
+        case .endDate:
+            VStack(alignment: .leading, spacing: 8) {
+                Toggle("継続中", isOn: $entry.isOngoing)
+                    .disabled(entry.dateUnknown)
+                DatePicker(requiredLabel(for: field), selection: $entry.endDate, displayedComponents: .date)
+                    .disabled(entry.dateUnknown || entry.isOngoing)
+            }
+        case .url:
+            TextField(requiredLabel(for: field), text: $entry.url)
+                .disableAutocapitalizeIfAvailable()
+                .urlKeyboardIfAvailable()
+        case .comment:
+            VStack(alignment: .leading, spacing: 8) {
+                Text(requiredLabel(for: field))
+                    .font(.subheadline)
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+#if os(macOS)
+                    MacTextEditor(text: $entry.comment, lineSpacing: 4, inset: CGSize(width: 6, height: 8))
+#else
+                    TextEditor(text: $entry.comment)
+                        .lineSpacing(4)
+                        .textEditorStyle(.plain)
+                        .padding(.top, 8)
+                        .padding(.bottom, 8)
+                        .padding(.horizontal, 6)
+#endif
+                }
+                .frame(minHeight: 100)
+            }
+        case .tags:
+            TextField(requiredLabel(for: field), text: $entry.tags)
+        case .photos:
+#if os(iOS)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(requiredLabel(for: field))
+                    Spacer()
+                    PhotosPicker(
+                        selection: $selectedPhotoItems,
+                        maxSelectionCount: 10,
+                        matching: .images
+                    ) {
+                        Text(selectedPhotoItems.isEmpty ? "写真を選択" : "\(selectedPhotoItems.count) 枚")
+                    }
+                }
+                if !selectedPhotoData.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(selectedPhotoData.enumerated()), id: \.offset) { index, data in
+                                if let image = cachedUIImage(from: data, maxPixelSize: ImageDecode.editorThumbMaxPixel, kind: "editor") {
+                                    ZStack(alignment: .topTrailing) {
+                                        Image(uiImage: image)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 108, height: 72)
+                                            .clipped()
+                                            .cornerRadius(8)
+                                        HStack(spacing: 4) {
+                                            Button {
+                                                editingPhotoIndex = index
+                                            } label: {
+                                                Image(systemName: "crop")
+                                            }
+                                            Button {
+                                                movePhoto(from: index, to: index - 1)
+                                            } label: {
+                                                Image(systemName: "chevron.left.circle.fill")
+                                            }
+                                            .disabled(index == 0)
+
+                                            Button {
+                                                movePhoto(from: index, to: index + 1)
+                                            } label: {
+                                                Image(systemName: "chevron.right.circle.fill")
+                                            }
+                                            .disabled(index == selectedPhotoData.count - 1)
+
+                                            Button {
+                                                removePhoto(at: index)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                            }
+                                        }
+                                        .foregroundStyle(.white)
+                                        .background(RoundedRectangle(cornerRadius: 12).fill(.black.opacity(0.55)))
+                                        .padding(4)
+                                        .offset(x: 6, y: -6)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .onChange(of: selectedPhotoItems) { _, newItems in
+                let identifiers = newItems.compactMap { $0.itemIdentifier }
+                if identifiers.isEmpty {
+                    entry.photos = "\(newItems.count)"
+                } else {
+                    entry.photos = identifiers.joined(separator: ",")
+                }
+                Task {
+                    var loaded: [Data] = []
+                    for item in newItems {
+                        if let data = try? await item.loadTransferable(type: Data.self) {
+                            loaded.append(data)
+                        }
+                    }
+                    let compressed = loaded.compactMap { compressImageData($0) }
+                    await MainActor.run {
+                        appendPhotos(with: compressed, alreadyCompressed: true)
+                    }
+                }
+            }
+#else
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(requiredLabel(for: field))
+                    Spacer()
+                    Button("ファイルを選択") {
+                        showingFileImporter = true
+                    }
+                }
+
+                if !selectedPhotoData.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        HStack(spacing: 8) {
+                            ForEach(Array(selectedPhotoData.enumerated()), id: \.offset) { index, data in
+                                if let image = cachedNSImage(from: data, maxPixelSize: ImageDecode.editorThumbMaxPixel, kind: "editor") {
+                                    ZStack(alignment: .topTrailing) {
+                                        Image(nsImage: image)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 108, height: 72)
+                                            .clipped()
+                                            .cornerRadius(8)
+                                        HStack(spacing: 4) {
+                                            Button {
+                                                editingPhotoIndex = index
+                                            } label: {
+                                                Image(systemName: "crop")
+                                            }
+                                            Button {
+                                                movePhoto(from: index, to: index - 1)
+                                            } label: {
+                                                Image(systemName: "chevron.left.circle.fill")
+                                            }
+                                            .disabled(index == 0)
+
+                                            Button {
+                                                movePhoto(from: index, to: index + 1)
+                                            } label: {
+                                                Image(systemName: "chevron.right.circle.fill")
+                                            }
+                                            .disabled(index == selectedPhotoData.count - 1)
+
+                                            Button {
+                                                removePhoto(at: index)
+                                            } label: {
+                                                Image(systemName: "xmark.circle.fill")
+                                            }
+                                        }
+                                        .foregroundStyle(.white)
+                                        .background(RoundedRectangle(cornerRadius: 12).fill(.black.opacity(0.55)))
+                                        .padding(4)
+                                        .offset(x: 6, y: -6)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [6]))
+                    .frame(height: 70)
+                    .overlay(
+                        Text("ここに写真をドロップ")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    )
+                    .onDrop(of: [UTType.image, UTType.fileURL], isTargeted: nil) { providers in
+                        Task {
+                            let loaded = await loadDroppedImages(providers: providers)
+                            await MainActor.run {
+                            appendPhotos(with: loaded)
+                            }
+                        }
+                        return true
+                    }
+            }
+            .fileImporter(
+                isPresented: $showingFileImporter,
+                allowedContentTypes: [.image],
+                allowsMultipleSelection: true
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    let loaded = urls.compactMap { try? Data(contentsOf: $0) }
+                    appendPhotos(with: loaded)
+                case .failure:
+                    break
+                }
+            }
+#endif
+        case .active:
+            Toggle(requiredLabel(for: field), isOn: $entry.isActive)
+        case nil:
+            switch field.type {
+            case .text:
+                TextField(requiredLabel(for: field), text: bindingText(for: field, category: category))
+            case .textArea:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(requiredLabel(for: field))
+                        .font(.subheadline)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+#if os(macOS)
+                        MacTextEditor(text: bindingTextArea(for: field, category: category), lineSpacing: 4, inset: CGSize(width: 6, height: 8))
+#else
+                        TextEditor(text: bindingTextArea(for: field, category: category))
+                            .lineSpacing(4)
+                            .textEditorStyle(.plain)
+                            .padding(.top, 8)
+                            .padding(.bottom, 8)
+                            .padding(.horizontal, 6)
+#endif
+                    }
+                    .frame(minHeight: 100)
+                }
+            case .date:
+                DatePicker(requiredLabel(for: field), selection: bindingDate(for: field, category: category), displayedComponents: .date)
+            case .number:
+                TextField(requiredLabel(for: field), value: bindingNumber(for: field, category: category), formatter: numberFormatter)
+                    .numberKeyboardIfAvailable()
+            case .url:
+                TextField(requiredLabel(for: field), text: bindingURL(for: field, category: category))
+                    .disableAutocapitalizeIfAvailable()
+                    .urlKeyboardIfAvailable()
+            case .toggle:
+                Toggle(requiredLabel(for: field), isOn: bindingToggle(for: field, category: category))
+        case .comboBox:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(requiredLabel(for: field))
+                        .font(.subheadline)
+                    ComboBoxInputView(
+                        text: bindingText(for: field, category: category),
+                        placeholder: requiredLabel(for: field),
+                        suggestions: comboBoxOptions(for: field)
+                    )
+                    let options = comboBoxOptions(for: field)
+                    if !options.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(options, id: \.self) { option in
+                                    Button {
+                                        entry.setValue(.text(option), for: field, category: category)
+                                    } label: {
+                                        Text(option)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 4)
+                                            .background(Color.secondary.opacity(0.15))
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func requiredLabel(for field: FieldDefinitionModel) -> String {
+        field.isRequired ? "\(field.name) *" : field.name
+    }
+
+    private func missingRequiredFields() -> [FieldDefinitionModel] {
+        category.orderedFields().filter { field in
+            guard field.isRequired else { return false }
+            return !isFieldFilled(field)
+        }
+    }
+
+    private func isFieldFilled(_ field: FieldDefinitionModel) -> Bool {
+        switch field.standardKey {
+        case .startDate, .endDate:
+            return true
+        case .url:
+            return !entry.url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .comment:
+            return !entry.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .tags:
+            return !entry.tags.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .photos:
+            return !entry.photos.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .active:
+            return true
+        case nil:
+            switch field.type {
+            case .text, .textArea, .url, .comboBox:
+                return !(entry.value(for: field)?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            case .number, .date:
+                return entry.value(for: field) != nil
+            case .toggle:
+                return true
+            }
+        }
+    }
+
+    private func bindingText(for field: FieldDefinitionModel, category: CategoryModel?) -> Binding<String> {
+        Binding(
+            get: { entry.value(for: field)?.stringValue ?? "" },
+            set: { entry.setValue(.text($0), for: field, category: category) }
+        )
+    }
+
+    private func comboBoxOptions(for field: FieldDefinitionModel) -> [String] {
+        let values = allEntries.compactMap { item -> String? in
+            guard item.category?.id == category.id else { return nil }
+            let value = item.value(for: field)?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return value.isEmpty ? nil : value
+        }
+        let unique = Array(Set(values)).sorted()
+        return unique
+    }
+
+    private func bindingTextArea(for field: FieldDefinitionModel, category: CategoryModel?) -> Binding<String> {
+        Binding(
+            get: { entry.value(for: field)?.stringValue ?? "" },
+            set: { entry.setValue(.textArea($0), for: field, category: category) }
+        )
+    }
+
+    private func bindingURL(for field: FieldDefinitionModel, category: CategoryModel?) -> Binding<String> {
+        Binding(
+            get: { entry.value(for: field)?.stringValue ?? "" },
+            set: { entry.setValue(.url($0), for: field, category: category) }
+        )
+    }
+
+    private func bindingNumber(for field: FieldDefinitionModel, category: CategoryModel?) -> Binding<Double> {
+        Binding(
+            get: { entry.value(for: field)?.numberValue ?? 0 },
+            set: { entry.setValue(.number($0), for: field, category: category) }
+        )
+    }
+
+    private func bindingDate(for field: FieldDefinitionModel, category: CategoryModel?) -> Binding<Date> {
+        Binding(
+            get: { entry.value(for: field)?.dateValue ?? Date() },
+            set: { entry.setValue(.date($0), for: field, category: category) }
+        )
+    }
+
+    private func bindingToggle(for field: FieldDefinitionModel, category: CategoryModel?) -> Binding<Bool> {
+        Binding(
+            get: { entry.value(for: field)?.toggleValue ?? false },
+            set: { entry.setValue(.toggle($0), for: field, category: category) }
+        )
+    }
+
+    private func updatePhotos(with data: [Data]) {
+        let compressed = data.compactMap { compressImageData($0) }
+        selectedPhotoData = Array(compressed.prefix(10))
+        entry.setPhotos(selectedPhotoData)
+        entry.photos = "\(selectedPhotoData.count)"
+    }
+
+    private func appendPhotos(with data: [Data], alreadyCompressed: Bool = false) {
+        let incoming = alreadyCompressed ? data : data.compactMap { compressImageData($0) }
+        let merged = selectedPhotoData + incoming
+        selectedPhotoData = Array(merged.prefix(10))
+        entry.setPhotos(selectedPhotoData)
+        entry.photos = "\(selectedPhotoData.count)"
+    }
+
+    private func removePhoto(at index: Int) {
+        guard selectedPhotoData.indices.contains(index) else { return }
+        var updated = selectedPhotoData
+        updated.remove(at: index)
+        updatePhotos(with: updated)
+    }
+
+    private func movePhoto(from index: Int, to newIndex: Int) {
+        guard selectedPhotoData.indices.contains(index),
+              selectedPhotoData.indices.contains(newIndex) else {
+            return
+        }
+        var updated = selectedPhotoData
+        let item = updated.remove(at: index)
+        updated.insert(item, at: newIndex)
+        updatePhotos(with: updated)
+    }
+
+    private func replacePhoto(at index: Int, with data: Data) {
+        guard selectedPhotoData.indices.contains(index) else { return }
+        var updated = selectedPhotoData
+        updated[index] = data
+        updatePhotos(with: updated)
+    }
+
+#if os(macOS)
+
+    private func loadDroppedImages(providers: [NSItemProvider]) async -> [Data] {
+        var loaded: [Data] = []
+        for provider in providers {
+            if provider.canLoadObject(ofClass: NSImage.self) {
+                if let image = await loadNSImage(from: provider),
+                   let data = image.pngData() ?? image.tiffRepresentation {
+                    loaded.append(data)
+                }
+                continue
+            }
+
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                if let urlData = await loadData(from: provider, typeIdentifier: UTType.fileURL.identifier),
+                   let url = URL(dataRepresentation: urlData, relativeTo: nil),
+                   let data = try? Data(contentsOf: url) {
+                    loaded.append(data)
+                }
+                continue
+            }
+
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                if let data = await loadData(from: provider, typeIdentifier: UTType.image.identifier) {
+                    loaded.append(data)
+                }
+            }
+        }
+        return Array(loaded.prefix(10))
+    }
+
+    private func loadNSImage(from provider: NSItemProvider) async -> NSImage? {
+        await withCheckedContinuation { continuation in
+            provider.loadObject(ofClass: NSImage.self) { object, _ in
+                continuation.resume(returning: object as? NSImage)
+            }
+        }
+    }
+
+    private func loadData(from provider: NSItemProvider, typeIdentifier: String) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
+                if let data = item as? Data {
+                    continuation.resume(returning: data)
+                } else if let url = item as? URL {
+                    continuation.resume(returning: try? Data(contentsOf: url))
+                } else {
+                    continuation.resume(returning: nil)
+                }
+            }
+        }
+    }
+#endif
+}
+
+private struct ComboBoxInputView: View {
+    @Binding var text: String
+    var placeholder: String
+    var suggestions: [String]
+
+    private var filteredSuggestions: [String] {
+        let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return suggestions }
+        return suggestions.filter { $0.localizedCaseInsensitiveContains(query) }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(placeholder, text: $text)
+        }
+    }
+}
+
+private struct ExportFileDocument: FileDocument {
+    static var readableContentTypes: [UTType] { [.json] }
+    var data: Data
+
+    init(data: Data) {
+        self.data = data
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        data = configuration.file.regularFileContents ?? Data()
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
+#if os(iOS)
+private struct ActivityShareView: UIViewControllerRepresentable {
+    var items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+private struct DocumentPickerView: UIViewControllerRepresentable {
+    var allowedTypes: [UTType]
+    var onResult: (Result<URL, Error>) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onResult: onResult)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let controller = UIDocumentPickerViewController(forOpeningContentTypes: allowedTypes, asCopy: true)
+        controller.allowsMultipleSelection = false
+        controller.delegate = context.coordinator
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        private let onResult: (Result<URL, Error>) -> Void
+
+        init(onResult: @escaping (Result<URL, Error>) -> Void) {
+            self.onResult = onResult
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                onResult(.success(url))
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onResult(.failure(CancellationError()))
+        }
+    }
+}
+#endif
+
+#if os(macOS)
+private struct MacTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    var lineSpacing: CGFloat
+    var inset: CGSize
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = false
+
+        let textView = NSTextView()
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.isEditable = true
+        textView.isSelectable = true
+        textView.drawsBackground = false
+        textView.textContainerInset = inset
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.delegate = context.coordinator
+        textView.string = text
+        applyParagraphStyle(to: textView)
+
+        scrollView.documentView = textView
+        return scrollView
+    }
+
+    func updateNSView(_ nsView: NSScrollView, context: Context) {
+        guard let textView = nsView.documentView as? NSTextView else { return }
+        if textView.string != text {
+            textView.string = text
+        }
+        if textView.textContainerInset != inset {
+            textView.textContainerInset = inset
+        }
+        if textView.textContainer?.lineFragmentPadding != 0 {
+            textView.textContainer?.lineFragmentPadding = 0
+        }
+        applyParagraphStyle(to: textView)
+    }
+
+    private func applyParagraphStyle(to textView: NSTextView) {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = lineSpacing
+        textView.defaultParagraphStyle = style
+        textView.typingAttributes[.paragraphStyle] = style
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        private let parent: MacTextEditor
+
+        init(_ parent: MacTextEditor) {
+            self.parent = parent
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            parent.text = textView.string
+        }
+    }
+}
+#endif
+
+#if os(iOS)
+private enum ImageDecode {
+    static let cardMaxPixel: Int = 1400
+    static let thumbMaxPixel: Int = 320
+    static let editorThumbMaxPixel: Int = 360
+    static let storageMaxPixel: Int = 1200
+    static let storageQuality: CGFloat = 0.65
+}
+
+private func makeUIImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+    guard let cgImage = makeCGImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+    return UIImage(cgImage: cgImage)
+}
+#else
+private enum ImageDecode {
+    static let cardMaxPixel: Int = 1600
+    static let thumbMaxPixel: Int = 360
+    static let editorThumbMaxPixel: Int = 420
+    static let storageMaxPixel: Int = 1200
+    static let storageQuality: CGFloat = 0.65
+}
+
+private func makeNSImage(from data: Data, maxPixelSize: Int) -> NSImage? {
+    guard let cgImage = makeCGImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+    return NSImage(cgImage: cgImage, size: .zero)
+}
+#endif
+
+private func makeCGImage(from data: Data, maxPixelSize: Int) -> CGImage? {
+    let options: [CFString: Any] = [
+        kCGImageSourceShouldCache: false,
+        kCGImageSourceCreateThumbnailFromImageAlways: true,
+        kCGImageSourceCreateThumbnailWithTransform: true,
+        kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        kCGImageSourceShouldCacheImmediately: false
+    ]
+    guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+}
+
+private func imageCacheKey(for data: Data, maxPixelSize: Int, kind: String) -> NSString {
+    var prefix: UInt64 = 0
+    var suffix: UInt64 = 0
+    if data.count >= 8 {
+        data.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                prefix = readUInt64(from: base)
+                suffix = readUInt64(from: base.advanced(by: max(0, data.count - 8)))
+            }
+        }
+    }
+    let key = "\(kind)-\(maxPixelSize)-\(data.count)-\(prefix)-\(suffix)"
+    return key as NSString
+}
+
+private func readUInt64(from pointer: UnsafeRawPointer) -> UInt64 {
+    var value: UInt64 = 0
+    memcpy(&value, pointer, MemoryLayout<UInt64>.size)
+    return value
+}
+
+#if os(iOS)
+private final class ImageCache {
+    static let shared = ImageCache()
+    private let cache = NSCache<NSString, UIImage>()
+
+    private init() {
+        cache.countLimit = 80
+        cache.totalCostLimit = 64 * 1024 * 1024
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.cache.removeAllObjects()
+        }
+    }
+
+    func image(for key: NSString) -> UIImage? {
+        cache.object(forKey: key)
+    }
+
+    func set(_ image: UIImage, for key: NSString, cost: Int) {
+        cache.setObject(image, forKey: key, cost: cost)
+    }
+}
+
+private func cachedUIImage(from data: Data, maxPixelSize: Int, kind: String) -> UIImage? {
+    let key = imageCacheKey(for: data, maxPixelSize: maxPixelSize, kind: kind)
+    if let cached = ImageCache.shared.image(for: key) {
+        return cached
+    }
+    guard let cgImage = makeCGImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+    let image = UIImage(cgImage: cgImage)
+    let cost = cgImage.bytesPerRow * cgImage.height
+    ImageCache.shared.set(image, for: key, cost: cost)
+    return image
+}
+#else
+private final class ImageCache {
+    static let shared = ImageCache()
+    private let cache = NSCache<NSString, NSImage>()
+
+    private init() {
+        cache.countLimit = 300
+        cache.totalCostLimit = 512 * 1024 * 1024
+    }
+
+    func image(for key: NSString) -> NSImage? {
+        cache.object(forKey: key)
+    }
+
+    func set(_ image: NSImage, for key: NSString, cost: Int) {
+        cache.setObject(image, forKey: key, cost: cost)
+    }
+}
+
+private func cachedNSImage(from data: Data, maxPixelSize: Int, kind: String) -> NSImage? {
+    let key = imageCacheKey(for: data, maxPixelSize: maxPixelSize, kind: kind)
+    if let cached = ImageCache.shared.image(for: key) {
+        return cached
+    }
+    guard let cgImage = makeCGImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+    let image = NSImage(cgImage: cgImage, size: .zero)
+    let cost = cgImage.bytesPerRow * cgImage.height
+    ImageCache.shared.set(image, for: key, cost: cost)
+    return image
+}
+#endif
+
+private func compressImageData(_ data: Data) -> Data? {
+    guard let cgImage = makeCGImage(from: data, maxPixelSize: ImageDecode.storageMaxPixel) else {
+        return nil
+    }
+    let output = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else {
+        return nil
+    }
+    let options: [CFString: Any] = [
+        kCGImageDestinationLossyCompressionQuality: ImageDecode.storageQuality
+    ]
+    CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return output as Data
+}
+
+#if os(macOS)
+private extension NSImage {
+    func pngData() -> Data? {
+        guard let tiff = tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff) else {
+            return nil
+        }
+        return rep.representation(using: .png, properties: [:])
+    }
+}
+#endif
+
+private extension View {
+    @ViewBuilder
+    func numberKeyboardIfAvailable() -> some View {
+#if os(iOS)
+        self.keyboardType(.decimalPad)
+#else
+        self
+#endif
+    }
+
+    @ViewBuilder
+    func urlKeyboardIfAvailable() -> some View {
+#if os(iOS)
+        self.keyboardType(.URL)
+#else
+        self
+#endif
+    }
+
+    @ViewBuilder
+    func disableAutocapitalizeIfAvailable() -> some View {
+#if os(iOS)
+        self.textInputAutocapitalization(.never)
+#else
+        self
+#endif
+    }
 }
