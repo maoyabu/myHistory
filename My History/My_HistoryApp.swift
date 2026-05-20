@@ -27,6 +27,7 @@ struct My_HistoryApp: App {
                 HistoryEntryModel.self,
                 AppMeta.self,
                 BackupSnapshot.self,
+                SearchHistoryModel.self,
                 configurations: configuration
             )
         } catch {
@@ -39,6 +40,7 @@ struct My_HistoryApp: App {
                     HistoryEntryModel.self,
                     AppMeta.self,
                     BackupSnapshot.self,
+                    SearchHistoryModel.self,
                     configurations: configuration
                 )
             } catch {

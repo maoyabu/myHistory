@@ -149,6 +149,27 @@ final class BackupSnapshot {
     }
 }
 
+@Model
+final class SearchHistoryModel {
+    var id: UUID = UUID()
+    var term: String = ""
+    var normalizedTerm: String = ""
+    var searchedAt: Date = Date()
+
+    init(term: String, searchedAt: Date = Date()) {
+        self.id = UUID()
+        self.term = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.normalizedTerm = normalizedSearchTerm(term)
+        self.searchedAt = searchedAt
+    }
+}
+
+func normalizedSearchTerm(_ term: String) -> String {
+    term
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+}
+
 enum BloodType: String, CaseIterable, Identifiable, Codable {
     case a
     case b

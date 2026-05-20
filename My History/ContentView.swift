@@ -204,18 +204,18 @@ struct ContentView: View {
 
             Section {
                 sidebarButton(
-                    title: SidebarItem.unknownDates.title,
-                    systemImage: SidebarItem.unknownDates.systemImage,
-                    isSelected: currentItem == .unknownDates
-                ) {
-                    currentItem = .unknownDates
-                }
-                sidebarButton(
                     title: SidebarItem.timeline.title,
                     systemImage: SidebarItem.timeline.systemImage,
                     isSelected: currentItem == .timeline
                 ) {
                     currentItem = .timeline
+                }
+                sidebarButton(
+                    title: SidebarItem.search.title,
+                    systemImage: SidebarItem.search.systemImage,
+                    isSelected: currentItem == .search
+                ) {
+                    currentItem = .search
                 }
             }
 
@@ -810,6 +810,7 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
     case list
     case unknownDates
     case timeline
+    case search
     case personalSettings
     case settings
 
@@ -823,6 +824,8 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
             return "MyHistory（年月日不明）"
         case .timeline:
             return "年表"
+        case .search:
+            return "検索"
         case .personalSettings:
             return "個人設定"
         case .settings:
@@ -838,6 +841,8 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
             return "calendar"
         case .timeline:
             return "chart.xyaxis.line"
+        case .search:
+            return "magnifyingglass"
         case .personalSettings:
             return "person.crop.circle"
         case .settings:
@@ -861,6 +866,22 @@ private enum ListMode: String, CaseIterable, Identifiable {
             return "小カード"
         case .smallList:
             return "リスト"
+        }
+    }
+}
+
+private enum SearchRankingPeriod: String, CaseIterable, Identifiable {
+    case weekly
+    case monthly
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .weekly:
+            return "週間"
+        case .monthly:
+            return "月間"
         }
     }
 }
@@ -923,12 +944,12 @@ private struct SidebarMenuView: View {
             }
 
             Button {
-                onSelect(.unknownDates)
+                onSelect(.timeline)
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: SidebarItem.unknownDates.systemImage)
+                    Image(systemName: SidebarItem.timeline.systemImage)
                         .frame(width: 18)
-                    Text(SidebarItem.unknownDates.title)
+                    Text(SidebarItem.timeline.title)
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                     Spacer(minLength: 0)
@@ -939,12 +960,12 @@ private struct SidebarMenuView: View {
             .buttonStyle(.plain)
 
             Button {
-                onSelect(.timeline)
+                onSelect(.search)
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: SidebarItem.timeline.systemImage)
+                    Image(systemName: SidebarItem.search.systemImage)
                         .frame(width: 18)
-                    Text(SidebarItem.timeline.title)
+                    Text(SidebarItem.search.title)
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                     Spacer(minLength: 0)
@@ -1024,6 +1045,8 @@ private struct DetailRootView: View {
                     categories: categories,
                     birthDate: appMeta.first?.birthDate
                 )
+            case .search:
+                SearchPageView()
             case .personalSettings:
                 PersonalSettingsView()
             case .settings:
@@ -1067,6 +1090,7 @@ private struct HistoryListView: View {
     @State private var isLoadingPage = false
     @State private var isAutoLoadingMore = false
     @State private var lastAutoLoadAt: Date = .distantPast
+    @State private var appliedSearchText: String = ""
 
     private let pageSize = 30
 
@@ -1100,12 +1124,12 @@ private struct HistoryListView: View {
 #endif
     }
 
-    private var normalizedSearchText: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private var normalizedAppliedSearchText: String {
+        normalizedSearchTerm(appliedSearchText)
     }
 
     private var visibleEntries: [HistoryEntryModel] {
-        let keyword = normalizedSearchText
+        let keyword = normalizedAppliedSearchText
         guard !keyword.isEmpty else { return loadedEntries }
         return loadedEntries.filter { matchesSearch($0, keyword: keyword) }
     }
@@ -1386,6 +1410,8 @@ private struct HistoryListView: View {
                 listMode: listMode,
                 isCompact: isCompactLayout,
                 searchText: $searchText,
+                filterCount: totalMatchingCount,
+                onSearch: performListSearch,
                 onEdit: { editingEntryID = $0 },
                 onDelete: deleteEntry,
                 onPreview: { previewEntry = $0 },
@@ -1396,8 +1422,7 @@ private struct HistoryListView: View {
             )
         } else {
             VStack(spacing: 8) {
-                HStack {
-                    Spacer()
+                HStack(spacing: 8) {
                     if isUnknownMode {
                         Text("MyHistory（年月日不明）")
                             .font(.subheadline.weight(.semibold))
@@ -1412,17 +1437,32 @@ private struct HistoryListView: View {
                         }
                         .pickerStyle(.menu)
                     }
+
+                    Text("\(totalMatchingCount)件")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(minWidth: 48, alignment: .leading)
+
+                    TextField("フリーワードで検索", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .disableAutocorrection(true)
+#if os(iOS)
+                        .textInputAutocapitalization(.never)
+#endif
+                        .onSubmit {
+                            performListSearch()
+                        }
+
+                    Button("検索") {
+                        performListSearch()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 4)
-
-                TextField("フリーワードで検索", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .disableAutocorrection(true)
-#if os(iOS)
-                    .textInputAutocapitalization(.never)
-#endif
-                    .padding(.horizontal, 16)
 
                 GeometryReader { proxy in
                     let listCardWidth = max(0, proxy.size.width - 32)
@@ -1615,6 +1655,14 @@ private struct HistoryListView: View {
         reloadEntries()
     }
 
+    private func performListSearch() {
+        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchText = term
+        appliedSearchText = term
+        guard !term.isEmpty else { return }
+        persistSearchHistory(term: term, in: modelContext)
+    }
+
     private func startAssignCategory(_ entryID: UUID) {
         assigningEntryID = entryID
         assigningCategoryID = uniqueCategoriesForPicker(categories).first?.id
@@ -1644,6 +1692,7 @@ private struct HistoryListView: View {
 }
 
 private struct TimelineView: View {
+    @Environment(\.modelContext) private var modelContext
 #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 #endif
@@ -1674,6 +1723,8 @@ private struct TimelineView: View {
     @State private var visibleEntryCount: Int = 0
     @State private var isAutoLoadingMore = false
     @State private var lastAutoLoadAt: Date = .distantPast
+    @State private var timelineSearchText: String = ""
+    @State private var appliedTimelineSearchText: String = ""
 
     private let labelWidth: CGFloat = 120
     private let rowSpacing: CGFloat = 12
@@ -1686,12 +1737,22 @@ private struct TimelineView: View {
 #endif
     }
 
-    private var allFilteredEntries: [HistoryEntryModel] {
+    private var categoryFilteredEntries: [HistoryEntryModel] {
         let base = entries.filter { !$0.dateUnknown }
         if let id = selectedCategoryID {
             return base.filter { $0.category?.id == id }
         }
         return base
+    }
+
+    private var allFilteredEntries: [HistoryEntryModel] {
+        let keyword = normalizedSearchTerm(appliedTimelineSearchText)
+        guard !keyword.isEmpty else { return categoryFilteredEntries }
+        return categoryFilteredEntries.filter { matchesTimelineSearch($0, keyword: keyword) }
+    }
+
+    private var categoryFilteredCount: Int {
+        categoryFilteredEntries.count
     }
 
     private var initialEntryLimit: Int {
@@ -1731,6 +1792,29 @@ private struct TimelineView: View {
             try? await Task.sleep(for: .milliseconds(250))
             isAutoLoadingMore = false
         }
+    }
+
+    private func performTimelineSearch() {
+        let term = timelineSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        timelineSearchText = term
+        appliedTimelineSearchText = term
+        resetVisibleEntryCount()
+        guard !term.isEmpty else { return }
+        persistSearchHistory(term: term, in: modelContext)
+    }
+
+    private func matchesTimelineSearch(_ entry: HistoryEntryModel, keyword: String) -> Bool {
+        guard !keyword.isEmpty else { return true }
+        let category = entry.category
+        var terms: [String] = []
+        terms.append(entry.primaryText(category: category))
+        terms.append(category?.name ?? "")
+        terms.append(entry.tags)
+        terms.append(entry.comment)
+        terms.append(entry.url)
+        terms.append(contentsOf: displayTexts(for: entry, category: category))
+        let haystack = terms.joined(separator: " ").lowercased()
+        return haystack.contains(keyword)
     }
 
     private var timelineCategories: [CategoryModel] {
@@ -1778,6 +1862,27 @@ private struct TimelineView: View {
                     }
                     .pickerStyle(.menu)
 
+                    Text("\(categoryFilteredCount)件")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .frame(minWidth: 48, alignment: .leading)
+
+                    TextField("フリーワードで検索", text: $timelineSearchText)
+                        .textFieldStyle(.roundedBorder)
+                        .disableAutocorrection(true)
+#if os(iOS)
+                        .textInputAutocapitalization(.never)
+#endif
+                        .onSubmit {
+                            performTimelineSearch()
+                        }
+
+                    Button("検索") {
+                        performTimelineSearch()
+                    }
+                    .buttonStyle(.borderedProminent)
+
                     Button {
                         addingEntry = true
                     } label: {
@@ -1790,7 +1895,7 @@ private struct TimelineView: View {
                     }
                     .buttonStyle(.plain)
 
-                    Spacer()
+                    Spacer(minLength: 0)
 
                     if !isCompactLayout, !isPhotoPanelVisible {
                         photoPanelVisibilityButton
@@ -3346,6 +3451,8 @@ private struct HistoryGridView: View {
     var listMode: ListMode
     var isCompact: Bool
     @Binding var searchText: String
+    var filterCount: Int
+    var onSearch: () -> Void
     var onEdit: (UUID) -> Void
     var onDelete: (HistoryEntryModel) -> Void
     var onPreview: (HistoryEntryModel) -> Void
@@ -3383,12 +3490,28 @@ private struct HistoryGridView: View {
                             }
                             .pickerStyle(.menu)
                         }
-                        TextField("フリーワードで検索", text: $searchText)
-                            .textFieldStyle(.roundedBorder)
-                            .disableAutocorrection(true)
+
+                        Text("\(filterCount)件")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .frame(minWidth: 48, alignment: .leading)
+
+                        HStack(spacing: 8) {
+                            TextField("フリーワードで検索", text: $searchText)
+                                .textFieldStyle(.roundedBorder)
+                                .disableAutocorrection(true)
 #if os(iOS)
-                            .textInputAutocapitalization(.never)
+                                .textInputAutocapitalization(.never)
 #endif
+                                .onSubmit {
+                                    onSearch()
+                                }
+                            Button("検索") {
+                                onSearch()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
                         Spacer()
                     }
                     .padding(.horizontal, 16)
@@ -3675,6 +3798,387 @@ private struct RestoringOverlayView: View {
             .background(.ultraThinMaterial)
             .clipShape(RoundedRectangle(cornerRadius: 16))
             .shadow(radius: 12)
+        }
+    }
+}
+
+private struct SearchPageView: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \SearchHistoryModel.searchedAt, order: .reverse) private var searchHistory: [SearchHistoryModel]
+    @Query private var entries: [HistoryEntryModel]
+
+    @State private var searchText: String = ""
+    @State private var selectedRankingPeriod: SearchRankingPeriod = .weekly
+    @State private var previewEntry: HistoryEntryModel?
+
+    private var searchableEntries: [HistoryEntryModel] {
+        entries.sorted { lhs, rhs in
+            if lhs.dateUnknown != rhs.dateUnknown {
+                return !lhs.dateUnknown
+            }
+            return lhs.startDate > rhs.startDate
+        }
+    }
+
+    private var normalizedText: String {
+        normalizedSearchTerm(searchText)
+    }
+
+    private var recentSearchTerms: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+
+        for item in searchHistory {
+            guard !item.normalizedTerm.isEmpty else { continue }
+            guard seen.insert(item.normalizedTerm).inserted else { continue }
+            result.append(item.term)
+            if result.count == 20 {
+                break
+            }
+        }
+
+        return result
+    }
+
+    private var searchResults: [HistoryEntryModel] {
+        guard !normalizedText.isEmpty else { return [] }
+        return searchableEntries.filter { matchesSearch($0, keyword: normalizedText) }
+    }
+
+    private var previousWeekRanking: [SearchKeywordRank] {
+        keywordRanking(in: previousWeekInterval())
+    }
+
+    private var previousMonthRanking: [SearchKeywordRank] {
+        keywordRanking(in: previousMonthInterval())
+    }
+
+    private var activeRankingItems: [SearchKeywordRank] {
+        switch selectedRankingPeriod {
+        case .weekly:
+            return previousWeekRanking
+        case .monthly:
+            return previousMonthRanking
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 8) {
+                    TextField("検索ワードを入力", text: $searchText)
+                        .textFieldStyle(.roundedBorder)
+                        .disableAutocorrection(true)
+#if os(iOS)
+                        .textInputAutocapitalization(.never)
+#endif
+                        .onSubmit {
+                            performSearch()
+                        }
+
+                    Button("検索") {
+                        performSearch()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("直近20件")
+                        .font(.subheadline.weight(.semibold))
+
+                    if recentSearchTerms.isEmpty {
+                        Text("まだ検索履歴はありません。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        SearchTagFlowLayout(spacing: 4, lineSpacing: 4) {
+                            ForEach(recentSearchTerms, id: \.self) { term in
+                                Button(term) {
+                                    applySearchTerm(term)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.secondary.opacity(0.12))
+                                .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("検索ワードランキング")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Picker("ランキング", selection: $selectedRankingPeriod) {
+                            ForEach(SearchRankingPeriod.allCases) { period in
+                                Text(period.title).tag(period)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 220)
+                    }
+
+                    Text(selectedRankingPeriod == .weekly ? rankingLabel(for: previousWeekInterval()) : rankingLabel(for: previousMonthInterval()))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if activeRankingItems.isEmpty {
+                        Text("対象期間の検索履歴はありません。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 6) {
+                            ForEach(Array(activeRankingItems.enumerated()), id: \.element.id) { index, item in
+                                Button {
+                                    applySearchTerm(item.term)
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        Text("\(index + 1)")
+                                            .font(.subheadline.monospacedDigit().weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 24, alignment: .leading)
+                                        Text(item.term)
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Text("\(item.count)")
+                                            .font(.subheadline.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
+                                    .background(Color.secondary.opacity(0.08))
+                                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                if !normalizedText.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("検索結果 \(searchResults.count)件")
+                            .font(.subheadline.weight(.semibold))
+
+                        if searchResults.isEmpty {
+                            Text("一致する履歴はありません。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(searchResults.prefix(20), id: \.id) { entry in
+                                searchResultRow(entry)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .navigationTitle("検索")
+        .sheet(item: $previewEntry) { entry in
+            HistoryPreviewView(entry: entry)
+        }
+    }
+
+    private func performSearch() {
+        let term = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return }
+        searchText = term
+        saveSearchTerm(term)
+    }
+
+    private func applySearchTerm(_ term: String) {
+        searchText = term
+        saveSearchTerm(term)
+    }
+
+    private func saveSearchTerm(_ term: String) {
+        persistSearchHistory(term: term, in: modelContext)
+    }
+
+    private func matchesSearch(_ entry: HistoryEntryModel, keyword: String) -> Bool {
+        guard !keyword.isEmpty else { return true }
+        let category = entry.category
+        var terms: [String] = []
+        terms.append(entry.primaryText(category: category))
+        terms.append(category?.name ?? "")
+        terms.append(entry.tags)
+        terms.append(entry.comment)
+        terms.append(entry.url)
+        terms.append(contentsOf: displayTexts(for: entry, category: category))
+        let haystack = terms.joined(separator: " ").lowercased()
+        return haystack.contains(keyword)
+    }
+
+    private func previousWeekInterval() -> DateInterval {
+        let calendar = Calendar.current
+        let now = Date()
+        let currentWeek = calendar.dateInterval(of: .weekOfYear, for: now) ?? DateInterval(start: now, end: now)
+        let previousWeekAnchor = calendar.date(byAdding: .day, value: -1, to: currentWeek.start) ?? currentWeek.start
+        return calendar.dateInterval(of: .weekOfYear, for: previousWeekAnchor) ?? currentWeek
+    }
+
+    private func previousMonthInterval() -> DateInterval {
+        let calendar = Calendar.current
+        let now = Date()
+        let currentMonth = calendar.dateInterval(of: .month, for: now) ?? DateInterval(start: now, end: now)
+        let previousMonthAnchor = calendar.date(byAdding: .day, value: -1, to: currentMonth.start) ?? currentMonth.start
+        return calendar.dateInterval(of: .month, for: previousMonthAnchor) ?? currentMonth
+    }
+
+    private func keywordRanking(in interval: DateInterval) -> [SearchKeywordRank] {
+        var grouped: [String: SearchKeywordRank] = [:]
+
+        for item in searchHistory where interval.contains(item.searchedAt) && !item.normalizedTerm.isEmpty {
+            if var existing = grouped[item.normalizedTerm] {
+                existing.count += 1
+                if item.searchedAt > existing.lastSearchedAt {
+                    existing.term = item.term
+                    existing.lastSearchedAt = item.searchedAt
+                }
+                grouped[item.normalizedTerm] = existing
+            } else {
+                grouped[item.normalizedTerm] = SearchKeywordRank(
+                    normalizedTerm: item.normalizedTerm,
+                    term: item.term,
+                    count: 1,
+                    lastSearchedAt: item.searchedAt
+                )
+            }
+        }
+
+        return grouped.values
+            .sorted { lhs, rhs in
+                if lhs.count == rhs.count {
+                    return lhs.lastSearchedAt > rhs.lastSearchedAt
+                }
+                return lhs.count > rhs.count
+            }
+            .prefix(10)
+            .map { $0 }
+    }
+
+    private func searchResultRow(_ entry: HistoryEntryModel) -> some View {
+        let category = entry.category
+        let detailText = displayTexts(for: entry, category: category).joined(separator: " / ")
+
+        return Button {
+            previewEntry = entry
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(entry.primaryText(category: category))
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(category?.name ?? "未分類")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+
+                Text(entry.dateRangeText())
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                if !detailText.isEmpty {
+                    Text(detailText)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(Color.secondary.opacity(0.08))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func rankingLabel(for interval: DateInterval) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy/MM/dd"
+        let endDate = Calendar.current.date(byAdding: .day, value: -1, to: interval.end) ?? interval.end
+        return "\(formatter.string(from: interval.start)) - \(formatter.string(from: endDate))"
+    }
+}
+
+private struct SearchKeywordRank: Identifiable {
+    var normalizedTerm: String
+    var term: String
+    var count: Int
+    var lastSearchedAt: Date
+
+    var id: String { normalizedTerm }
+}
+
+private func persistSearchHistory(term: String, in modelContext: ModelContext) {
+    let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+
+    modelContext.insert(SearchHistoryModel(term: trimmed))
+    do {
+        try modelContext.save()
+    } catch {
+        modelContext.rollback()
+    }
+}
+
+private struct SearchTagFlowLayout: Layout {
+    var spacing: CGFloat = 4
+    var lineSpacing: CGFloat = 4
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0, currentX + size.width > maxWidth {
+                usedWidth = max(usedWidth, currentX - spacing)
+                currentX = 0
+                currentY += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + spacing
+            usedWidth = max(usedWidth, currentX - spacing)
+        }
+
+        let totalHeight = subviews.isEmpty ? 0 : currentY + rowHeight
+        return CGSize(width: usedWidth, height: totalHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX, currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + lineSpacing
+                rowHeight = 0
+            }
+
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(width: size.width, height: size.height)
+            )
+            currentX += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
         }
     }
 }
