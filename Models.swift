@@ -84,6 +84,24 @@ final class AppMeta {
     var didSeedDefaults: Bool = false
     var lastSeedAt: Date? = nil
     var ownerName: String = ""
+    var lastNameKana: String = ""
+    var firstNameKana: String = ""
+    var lastName: String = ""
+    var firstName: String = ""
+    var postalCode: String = ""
+    var prefecture: String = ""
+    var city: String = ""
+    var streetAddress: String = ""
+    var homePhone: String = ""
+    var mobilePhone: String = ""
+    var email: String = ""
+    var genderRaw: String = Gender.unspecified.rawValue
+    var workSummary: String = ""
+    var qualifications: String = ""
+    var experienceKnowledge: String = ""
+    var selfPR: String = ""
+    @Attribute(.externalStorage)
+    var profilePhotoData: Data = Data()
     var birthDate: Date? = nil
     var bloodTypeRaw: String = BloodType.unknown.rawValue
     var customFieldTypeOptionsData: Data = Data()
@@ -98,6 +116,11 @@ final class AppMeta {
     var bloodType: BloodType {
         get { BloodType(rawValue: bloodTypeRaw) ?? .unknown }
         set { bloodTypeRaw = newValue.rawValue }
+    }
+
+    var gender: Gender {
+        get { Gender(rawValue: genderRaw) ?? .unspecified }
+        set { genderRaw = newValue.rawValue }
     }
 
     func customFieldTypeOptions() -> [String] {
@@ -186,6 +209,28 @@ enum BloodType: String, CaseIterable, Identifiable, Codable {
         case .o: return "O"
         case .ab: return "AB"
         case .unknown: return "不明"
+        }
+    }
+}
+
+enum Gender: String, CaseIterable, Identifiable, Codable {
+    case unspecified
+    case male
+    case female
+    case other
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .unspecified:
+            return "未設定"
+        case .male:
+            return "男性"
+        case .female:
+            return "女性"
+        case .other:
+            return "その他"
         }
     }
 }
@@ -783,9 +828,129 @@ struct BackupAppMeta: Codable {
     var didSeedDefaults: Bool
     var lastSeedAt: Date?
     var ownerName: String
+    var lastNameKana: String
+    var firstNameKana: String
+    var lastName: String
+    var firstName: String
+    var postalCode: String
+    var prefecture: String
+    var city: String
+    var streetAddress: String
+    var homePhone: String
+    var mobilePhone: String
+    var email: String
+    var genderRaw: String
+    var workSummary: String
+    var qualifications: String
+    var experienceKnowledge: String
+    var selfPR: String
+    var profilePhotoData: Data
     var birthDate: Date?
     var bloodTypeRaw: String
     var customFieldTypeOptionsData: Data
+
+    init(
+        didSeedDefaults: Bool,
+        lastSeedAt: Date?,
+        ownerName: String,
+        lastNameKana: String = "",
+        firstNameKana: String = "",
+        lastName: String = "",
+        firstName: String = "",
+        postalCode: String = "",
+        prefecture: String = "",
+        city: String = "",
+        streetAddress: String = "",
+        homePhone: String = "",
+        mobilePhone: String = "",
+        email: String = "",
+        genderRaw: String = Gender.unspecified.rawValue,
+        workSummary: String = "",
+        qualifications: String = "",
+        experienceKnowledge: String = "",
+        selfPR: String = "",
+        profilePhotoData: Data = Data(),
+        birthDate: Date?,
+        bloodTypeRaw: String,
+        customFieldTypeOptionsData: Data
+    ) {
+        self.didSeedDefaults = didSeedDefaults
+        self.lastSeedAt = lastSeedAt
+        self.ownerName = ownerName
+        self.lastNameKana = lastNameKana
+        self.firstNameKana = firstNameKana
+        self.lastName = lastName
+        self.firstName = firstName
+        self.postalCode = postalCode
+        self.prefecture = prefecture
+        self.city = city
+        self.streetAddress = streetAddress
+        self.homePhone = homePhone
+        self.mobilePhone = mobilePhone
+        self.email = email
+        self.genderRaw = genderRaw
+        self.workSummary = workSummary
+        self.qualifications = qualifications
+        self.experienceKnowledge = experienceKnowledge
+        self.selfPR = selfPR
+        self.profilePhotoData = profilePhotoData
+        self.birthDate = birthDate
+        self.bloodTypeRaw = bloodTypeRaw
+        self.customFieldTypeOptionsData = customFieldTypeOptionsData
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case didSeedDefaults
+        case lastSeedAt
+        case ownerName
+        case lastNameKana
+        case firstNameKana
+        case lastName
+        case firstName
+        case postalCode
+        case prefecture
+        case city
+        case streetAddress
+        case homePhone
+        case mobilePhone
+        case email
+        case genderRaw
+        case workSummary
+        case qualifications
+        case experienceKnowledge
+        case selfPR
+        case profilePhotoData
+        case birthDate
+        case bloodTypeRaw
+        case customFieldTypeOptionsData
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        didSeedDefaults = try container.decodeIfPresent(Bool.self, forKey: .didSeedDefaults) ?? false
+        lastSeedAt = try container.decodeIfPresent(Date.self, forKey: .lastSeedAt)
+        ownerName = try container.decodeIfPresent(String.self, forKey: .ownerName) ?? ""
+        lastNameKana = try container.decodeIfPresent(String.self, forKey: .lastNameKana) ?? ""
+        firstNameKana = try container.decodeIfPresent(String.self, forKey: .firstNameKana) ?? ""
+        lastName = try container.decodeIfPresent(String.self, forKey: .lastName) ?? ""
+        firstName = try container.decodeIfPresent(String.self, forKey: .firstName) ?? ""
+        postalCode = try container.decodeIfPresent(String.self, forKey: .postalCode) ?? ""
+        prefecture = try container.decodeIfPresent(String.self, forKey: .prefecture) ?? ""
+        city = try container.decodeIfPresent(String.self, forKey: .city) ?? ""
+        streetAddress = try container.decodeIfPresent(String.self, forKey: .streetAddress) ?? ""
+        homePhone = try container.decodeIfPresent(String.self, forKey: .homePhone) ?? ""
+        mobilePhone = try container.decodeIfPresent(String.self, forKey: .mobilePhone) ?? ""
+        email = try container.decodeIfPresent(String.self, forKey: .email) ?? ""
+        genderRaw = try container.decodeIfPresent(String.self, forKey: .genderRaw) ?? Gender.unspecified.rawValue
+        workSummary = try container.decodeIfPresent(String.self, forKey: .workSummary) ?? ""
+        qualifications = try container.decodeIfPresent(String.self, forKey: .qualifications) ?? ""
+        experienceKnowledge = try container.decodeIfPresent(String.self, forKey: .experienceKnowledge) ?? ""
+        selfPR = try container.decodeIfPresent(String.self, forKey: .selfPR) ?? ""
+        profilePhotoData = try container.decodeIfPresent(Data.self, forKey: .profilePhotoData) ?? Data()
+        birthDate = try container.decodeIfPresent(Date.self, forKey: .birthDate)
+        bloodTypeRaw = try container.decodeIfPresent(String.self, forKey: .bloodTypeRaw) ?? BloodType.unknown.rawValue
+        customFieldTypeOptionsData = try container.decodeIfPresent(Data.self, forKey: .customFieldTypeOptionsData) ?? Data()
+    }
 }
 
 struct ExportPackage: Codable {

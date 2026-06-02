@@ -177,68 +177,75 @@ struct ContentView: View {
 
     private var sidebarList: some View {
         List {
-            Section {
-                sidebarButton(
-                    title: SidebarItem.list.title,
-                    systemImage: SidebarItem.list.systemImage,
-                    isSelected: currentItem == .list && listMode == .standard
-                ) {
-                    listMode = .standard
-                    currentItem = .list
-                }
-                sidebarIndentedButton(
-                    title: ListMode.smallCard.title,
-                    isSelected: currentItem == .list && listMode == .smallCard
-                ) {
-                    listMode = .smallCard
-                    currentItem = .list
-                }
-                sidebarIndentedButton(
-                    title: ListMode.smallList.title,
-                    isSelected: currentItem == .list && listMode == .smallList
-                ) {
-                    listMode = .smallList
-                    currentItem = .list
-                }
+            sidebarButton(
+                title: SidebarItem.list.title,
+                systemImage: SidebarItem.list.systemImage,
+                isSelected: currentItem == .list && listMode == .standard
+            ) {
+                listMode = .standard
+                currentItem = .list
             }
-
-            Section {
-                sidebarButton(
-                    title: SidebarItem.timeline.title,
-                    systemImage: SidebarItem.timeline.systemImage,
-                    isSelected: currentItem == .timeline
-                ) {
-                    currentItem = .timeline
-                }
-                sidebarButton(
-                    title: SidebarItem.search.title,
-                    systemImage: SidebarItem.search.systemImage,
-                    isSelected: currentItem == .search
-                ) {
-                    currentItem = .search
-                }
+            sidebarButton(
+                title: ListMode.smallCard.title,
+                systemImage: "rectangle.grid.2x2",
+                isSelected: currentItem == .list && listMode == .smallCard
+            ) {
+                listMode = .smallCard
+                currentItem = .list
+            }
+            sidebarButton(
+                title: ListMode.smallList.title,
+                systemImage: "list.bullet.rectangle",
+                isSelected: currentItem == .list && listMode == .smallList
+            ) {
+                listMode = .smallList
+                currentItem = .list
+            }
+            sidebarButton(
+                title: SidebarItem.timeline.title,
+                systemImage: SidebarItem.timeline.systemImage,
+                isSelected: currentItem == .timeline
+            ) {
+                currentItem = .timeline
+            }
+            sidebarButton(
+                title: SidebarItem.search.title,
+                systemImage: SidebarItem.search.systemImage,
+                isSelected: currentItem == .search
+            ) {
+                currentItem = .search
+            }
+            sidebarButton(
+                title: SidebarItem.resume.title,
+                systemImage: SidebarItem.resume.systemImage,
+                isSelected: currentItem == .resume
+            ) {
+                currentItem = .resume
+            }
+            sidebarButton(
+                title: SidebarItem.workHistory.title,
+                systemImage: SidebarItem.workHistory.systemImage,
+                isSelected: currentItem == .workHistory
+            ) {
+                currentItem = .workHistory
             }
 
             Divider()
+                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
 
-            Section {
-                sidebarButton(
-                    title: SidebarItem.personalSettings.title,
-                    systemImage: SidebarItem.personalSettings.systemImage,
-                    isSelected: currentItem == .personalSettings
-                ) {
-                    currentItem = .personalSettings
-                }
+            sidebarButton(
+                title: SidebarItem.personalSettings.title,
+                systemImage: SidebarItem.personalSettings.systemImage,
+                isSelected: currentItem == .personalSettings
+            ) {
+                currentItem = .personalSettings
             }
-
-            Section {
-                sidebarButton(
-                    title: SidebarItem.settings.title,
-                    systemImage: SidebarItem.settings.systemImage,
-                    isSelected: currentItem == .settings
-                ) {
-                    currentItem = .settings
-                }
+            sidebarButton(
+                title: SidebarItem.settings.title,
+                systemImage: SidebarItem.settings.systemImage,
+                isSelected: currentItem == .settings
+            ) {
+                currentItem = .settings
             }
         }
         .listStyle(.sidebar)
@@ -248,21 +255,11 @@ struct ContentView: View {
     private func sidebarButton(title: String, systemImage: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: systemImage)
+                .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
         }
         .buttonStyle(.plain)
+        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 12))
         .listRowBackground(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
-    }
-
-    private func sidebarIndentedButton(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(.subheadline)
-            }
-            .padding(.leading, 24)
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
     }
 
     private func performAutoBackup() {
@@ -397,15 +394,7 @@ struct ContentView: View {
         keep.id = AppMeta.sharedID
 
         for meta in all where meta !== keep {
-            if keep.ownerName.isEmpty && !meta.ownerName.isEmpty {
-                keep.ownerName = meta.ownerName
-            }
-            if keep.birthDate == nil && meta.birthDate != nil {
-                keep.birthDate = meta.birthDate
-            }
-            if keep.bloodTypeRaw == BloodType.unknown.rawValue && meta.bloodTypeRaw != BloodType.unknown.rawValue {
-                keep.bloodTypeRaw = meta.bloodTypeRaw
-            }
+            mergeAppMetaFields(into: keep, from: meta)
             if keep.lastSeedAt == nil, let otherDate = meta.lastSeedAt {
                 keep.lastSeedAt = otherDate
             }
@@ -414,9 +403,53 @@ struct ContentView: View {
         persistNow("dedupeAppMeta")
     }
 
+    private func mergeAppMetaFields(into target: AppMeta, from source: AppMeta) {
+        if target.ownerName.isEmpty && !source.ownerName.isEmpty { target.ownerName = source.ownerName }
+        if target.lastNameKana.isEmpty && !source.lastNameKana.isEmpty { target.lastNameKana = source.lastNameKana }
+        if target.firstNameKana.isEmpty && !source.firstNameKana.isEmpty { target.firstNameKana = source.firstNameKana }
+        if target.lastName.isEmpty && !source.lastName.isEmpty { target.lastName = source.lastName }
+        if target.firstName.isEmpty && !source.firstName.isEmpty { target.firstName = source.firstName }
+        if target.postalCode.isEmpty && !source.postalCode.isEmpty { target.postalCode = source.postalCode }
+        if target.prefecture.isEmpty && !source.prefecture.isEmpty { target.prefecture = source.prefecture }
+        if target.city.isEmpty && !source.city.isEmpty { target.city = source.city }
+        if target.streetAddress.isEmpty && !source.streetAddress.isEmpty { target.streetAddress = source.streetAddress }
+        if target.homePhone.isEmpty && !source.homePhone.isEmpty { target.homePhone = source.homePhone }
+        if target.mobilePhone.isEmpty && !source.mobilePhone.isEmpty { target.mobilePhone = source.mobilePhone }
+        if target.email.isEmpty && !source.email.isEmpty { target.email = source.email }
+        if target.genderRaw == Gender.unspecified.rawValue && source.genderRaw != Gender.unspecified.rawValue {
+            target.genderRaw = source.genderRaw
+        }
+        if target.workSummary.isEmpty && !source.workSummary.isEmpty { target.workSummary = source.workSummary }
+        if target.qualifications.isEmpty && !source.qualifications.isEmpty { target.qualifications = source.qualifications }
+        if target.experienceKnowledge.isEmpty && !source.experienceKnowledge.isEmpty { target.experienceKnowledge = source.experienceKnowledge }
+        if target.selfPR.isEmpty && !source.selfPR.isEmpty { target.selfPR = source.selfPR }
+        if target.profilePhotoData.isEmpty && !source.profilePhotoData.isEmpty { target.profilePhotoData = source.profilePhotoData }
+        if target.birthDate == nil && source.birthDate != nil { target.birthDate = source.birthDate }
+        if target.bloodTypeRaw == BloodType.unknown.rawValue && source.bloodTypeRaw != BloodType.unknown.rawValue {
+            target.bloodTypeRaw = source.bloodTypeRaw
+        }
+    }
+
     private func metaScore(_ meta: AppMeta) -> Int {
         var score = 0
         if !meta.ownerName.isEmpty { score += 2 }
+        if !meta.lastName.isEmpty { score += 2 }
+        if !meta.firstName.isEmpty { score += 2 }
+        if !meta.lastNameKana.isEmpty { score += 1 }
+        if !meta.firstNameKana.isEmpty { score += 1 }
+        if !meta.postalCode.isEmpty { score += 1 }
+        if !meta.prefecture.isEmpty { score += 1 }
+        if !meta.city.isEmpty { score += 1 }
+        if !meta.streetAddress.isEmpty { score += 1 }
+        if !meta.homePhone.isEmpty { score += 1 }
+        if !meta.mobilePhone.isEmpty { score += 1 }
+        if !meta.email.isEmpty { score += 1 }
+        if meta.genderRaw != Gender.unspecified.rawValue { score += 1 }
+        if !meta.workSummary.isEmpty { score += 2 }
+        if !meta.qualifications.isEmpty { score += 1 }
+        if !meta.experienceKnowledge.isEmpty { score += 1 }
+        if !meta.selfPR.isEmpty { score += 2 }
+        if !meta.profilePhotoData.isEmpty { score += 2 }
         if meta.birthDate != nil { score += 2 }
         if meta.bloodTypeRaw != BloodType.unknown.rawValue { score += 1 }
         if meta.lastSeedAt != nil { score += 1 }
@@ -809,6 +842,8 @@ struct ContentView: View {
 private enum SidebarItem: String, CaseIterable, Identifiable {
     case list
     case unknownDates
+    case resume
+    case workHistory
     case timeline
     case search
     case personalSettings
@@ -822,6 +857,10 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
             return "MyHistory一覧"
         case .unknownDates:
             return "MyHistory（年月日不明）"
+        case .resume:
+            return "履歴書"
+        case .workHistory:
+            return "職務履歴書"
         case .timeline:
             return "年表"
         case .search:
@@ -839,6 +878,10 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
             return "list.bullet"
         case .unknownDates:
             return "calendar"
+        case .resume:
+            return "doc.text"
+        case .workHistory:
+            return "doc.richtext"
         case .timeline:
             return "chart.xyaxis.line"
         case .search:
@@ -909,39 +952,39 @@ private struct SidebarMenuView: View {
             }
             .buttonStyle(.plain)
 
-            VStack(alignment: .leading, spacing: 4) {
-                Button {
-                    listMode.wrappedValue = .smallCard
-                    onSelect(.list)
-                } label: {
-                    HStack(spacing: 10) {
-                        Spacer().frame(width: 18)
-                        Text(ListMode.smallCard.title)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 10)
+            Button {
+                listMode.wrappedValue = .smallCard
+                onSelect(.list)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "rectangle.grid.2x2")
+                        .frame(width: 18)
+                    Text(ListMode.smallCard.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
-
-                Button {
-                    listMode.wrappedValue = .smallList
-                    onSelect(.list)
-                } label: {
-                    HStack(spacing: 10) {
-                        Spacer().frame(width: 18)
-                        Text(ListMode.smallList.title)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 10)
-                }
-                .buttonStyle(.plain)
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
             }
+            .buttonStyle(.plain)
+
+            Button {
+                listMode.wrappedValue = .smallList
+                onSelect(.list)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "list.bullet.rectangle")
+                        .frame(width: 18)
+                    Text(ListMode.smallList.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
 
             Button {
                 onSelect(.timeline)
@@ -966,6 +1009,38 @@ private struct SidebarMenuView: View {
                     Image(systemName: SidebarItem.search.systemImage)
                         .frame(width: 18)
                     Text(SidebarItem.search.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onSelect(.resume)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SidebarItem.resume.systemImage)
+                        .frame(width: 18)
+                    Text(SidebarItem.resume.title)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 6)
+                .padding(.horizontal, 10)
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onSelect(.workHistory)
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: SidebarItem.workHistory.systemImage)
+                        .frame(width: 18)
+                    Text(SidebarItem.workHistory.title)
                         .font(.subheadline)
                         .foregroundStyle(.primary)
                     Spacer(minLength: 0)
@@ -1040,6 +1115,10 @@ private struct DetailRootView: View {
                     isUnknownMode: true,
                     listMode: listMode
                 )
+            case .resume:
+                ResumeView()
+            case .workHistory:
+                WorkHistoryDocumentPage()
             case .timeline:
                 TimelineView(
                     categories: categories,
@@ -1853,58 +1932,7 @@ private struct TimelineView: View {
             }
 
             VStack(spacing: 0) {
-                HStack(spacing: 12) {
-                    Picker("カテゴリー", selection: $selectedCategoryID) {
-                        Text("すべて").tag(UUID?.none)
-                        ForEach(timelineCategories) { category in
-                            Text(category.name).tag(UUID?.some(category.id))
-                        }
-                    }
-                    .pickerStyle(.menu)
-
-                    Text("\(categoryFilteredCount)件")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .frame(minWidth: 48, alignment: .leading)
-
-                    TextField("フリーワードで検索", text: $timelineSearchText)
-                        .textFieldStyle(.roundedBorder)
-                        .disableAutocorrection(true)
-#if os(iOS)
-                        .textInputAutocapitalization(.never)
-#endif
-                        .onSubmit {
-                            performTimelineSearch()
-                        }
-
-                    Button("検索") {
-                        performTimelineSearch()
-                    }
-                    .buttonStyle(.borderedProminent)
-
-                    Button {
-                        addingEntry = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 32, height: 32)
-                            .background(Color(red: 0.05, green: 0.43, blue: 0.99))
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-
-                    Spacer(minLength: 0)
-
-                    if !isCompactLayout, !isPhotoPanelVisible {
-                        photoPanelVisibilityButton
-                            .padding(.trailing, 12)
-                    }
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, isCompactLayout ? 16 : 0)
-                .padding(.vertical, 6)
+                timelineControlBar
 
                 if allFilteredEntries.isEmpty {
                     VStack(spacing: 8) {
@@ -1996,6 +2024,63 @@ private struct TimelineView: View {
         } message: {
             Text(photoPermissionAlertMessage)
         }
+    }
+
+    private var timelineControlBar: some View {
+        HStack(spacing: 12) {
+            Picker("カテゴリー", selection: $selectedCategoryID) {
+                Text("すべて").tag(UUID?.none)
+                ForEach(timelineCategories) { category in
+                    Text(category.name).tag(UUID?.some(category.id))
+                }
+            }
+            .pickerStyle(.menu)
+
+            Text("\(categoryFilteredCount)件")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(minWidth: 48, alignment: .leading)
+
+            TextField("フリーワードで検索", text: $timelineSearchText)
+                .textFieldStyle(.roundedBorder)
+                .disableAutocorrection(true)
+#if os(iOS)
+                .textInputAutocapitalization(.never)
+#endif
+                .onSubmit {
+                    performTimelineSearch()
+                }
+
+            Button("検索") {
+                performTimelineSearch()
+            }
+            .buttonStyle(.borderedProminent)
+
+            Button {
+                addingEntry = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .background(Color(red: 0.05, green: 0.43, blue: 0.99))
+                    .clipShape(Circle())
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
+
+            if !isCompactLayout, !isPhotoPanelVisible {
+                photoPanelVisibilityButton
+                    .padding(.trailing, 12)
+            }
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, isCompactLayout ? 16 : 12)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.trailing, (!isCompactLayout && isPhotoPanelVisible) ? 324 : 0)
     }
 
     private var photoPanelVisibilityButton: some View {
@@ -4183,6 +4268,744 @@ private struct SearchTagFlowLayout: Layout {
     }
 }
 
+private struct ResumeView: View {
+    @Query private var appMeta: [AppMeta]
+    @Query private var entries: [HistoryEntryModel]
+    @State private var selectedRow: ResumeHistoryRow?
+    @State private var exportErrorMessage: String?
+#if os(iOS)
+    @State private var shareURL: URL?
+#endif
+
+    private var meta: AppMeta {
+        appMeta.first ?? AppMeta()
+    }
+
+    private var educationRows: [ResumeHistoryRow] {
+        resumeRows(forDefaultKey: "education")
+    }
+
+    private var employmentRows: [ResumeHistoryRow] {
+        resumeRows(forDefaultKey: "employment")
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                ResumeDocumentView(
+                    meta: meta,
+                    educationRows: educationRows,
+                    employmentRows: employmentRows,
+                    onShowDetail: { selectedRow = $0 }
+                )
+                .padding(.horizontal, 24)
+            }
+            .frame(maxWidth: 980)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 18)
+            .padding(.bottom, 24)
+        }
+        .navigationTitle("履歴書")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    exportResumePDF()
+                } label: {
+                    Label("履歴書（PDF）", systemImage: "arrow.down.doc")
+                }
+            }
+        }
+        .sheet(item: $selectedRow) { row in
+            ResumeDetailSheet(row: row)
+        }
+        .alert("PDFの作成に失敗しました", isPresented: Binding(
+            get: { exportErrorMessage != nil },
+            set: { if !$0 { exportErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportErrorMessage ?? "")
+        }
+#if os(iOS)
+        .sheet(isPresented: Binding(
+            get: { shareURL != nil },
+            set: { if !$0 { shareURL = nil } }
+        )) {
+            if let shareURL {
+                ActivityShareView(items: [shareURL])
+            }
+        }
+#endif
+    }
+
+    private func resumeRows(forDefaultKey key: String) -> [ResumeHistoryRow] {
+        entries
+            .filter { entry in
+                entry.category?.defaultKey == key || entry.categoryDefaultKeySnapshot == key
+            }
+            .sorted { $0.startDate < $1.startDate }
+            .map { entry in
+                let category = entry.category
+                let company = resumeValue("会社名", entry: entry, category: category)
+                let school = resumeValue("学校名", entry: entry, category: category)
+                let title = key == "employment" ? company : school
+                let firstLine = [
+                    key == "employment" ? resumeValue("支社名", entry: entry, category: category) : resumeValue("学校区分", entry: entry, category: category),
+                    key == "employment" ? resumeValue("部署名", entry: entry, category: category) : "",
+                    key == "employment" ? resumeValue("役職", entry: entry, category: category) : ""
+                ]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "　")
+
+                return ResumeHistoryRow(
+                    kind: key == "employment" ? .employment : .education,
+                    period: resumePeriodText(entry),
+                    title: title.isEmpty ? entry.primaryText(category: category) : title,
+                    firstLine: firstLine,
+                    department: resumeValue("部署名", entry: entry, category: category),
+                    position: resumeValue("役職", entry: entry, category: category),
+                    summary: resumeValue("経歴（簡素）", entry: entry, category: category),
+                    appeal: resumeValue("経歴付加情報・アピールポイント", entry: entry, category: category),
+                    educationDetail: resumeValue("学校で学んだ事", entry: entry, category: category)
+                )
+            }
+    }
+
+    private func exportResumePDF() {
+        guard let data = makeResumePDFData() else {
+            exportErrorMessage = "PDFデータを作成できませんでした。"
+            return
+        }
+#if os(macOS)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = "MyHistory-Resume.pdf"
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url)
+            } catch {
+                exportErrorMessage = error.localizedDescription
+            }
+        }
+#else
+        do {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MyHistory-Resume-\(Int(Date().timeIntervalSince1970)).pdf")
+            try data.write(to: url, options: [.atomic])
+            shareURL = url
+        } catch {
+            exportErrorMessage = error.localizedDescription
+        }
+#endif
+    }
+
+    @MainActor
+    private func makeResumePDFData() -> Data? {
+        let width: CGFloat = 794
+        let renderer = ImageRenderer(
+            content: ResumeDocumentView(
+                meta: meta,
+                educationRows: educationRows,
+                employmentRows: employmentRows,
+                onShowDetail: nil
+            )
+            .frame(width: width, alignment: .top)
+            .background(Color.white)
+        )
+        renderer.scale = 2
+
+        let data = NSMutableData()
+        renderer.render { size, renderInContext in
+            var mediaBox = CGRect(origin: .zero, size: size)
+            guard let consumer = CGDataConsumer(data: data as CFMutableData),
+                  let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+                return
+            }
+            context.beginPDFPage(nil)
+            renderInContext(context)
+            context.endPDFPage()
+            context.closePDF()
+        }
+        return data as Data
+    }
+
+}
+
+private struct ResumeDocumentView: View {
+    var meta: AppMeta
+    var educationRows: [ResumeHistoryRow]
+    var employmentRows: [ResumeHistoryRow]
+    var onShowDetail: ((ResumeHistoryRow) -> Void)?
+    private let labelWidth: CGFloat = 115
+    private let detailWidth: CGFloat = 70
+    private let photoWidth: CGFloat = 170
+    private let rowMinHeight: CGFloat = 38
+    private let lineColor = Color.gray.opacity(0.35)
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("履歴書")
+                .font(.title3.weight(.bold))
+                .padding(.bottom, 4)
+
+            resumeProfileTable
+            ResumeSectionTable(title: "学歴", rows: educationRows, onShowDetail: onShowDetail)
+            ResumeSectionTable(title: "職歴", rows: employmentRows, onShowDetail: onShowDetail)
+            resumeTextSection(title: "自己PR", text: meta.selfPR)
+            resumeTextSection(title: "資格・特技", text: meta.qualifications)
+            resumeTextSection(title: "活かせる経験・知識・技術等", text: meta.experienceKnowledge)
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(.primary)
+        .padding(16)
+        .background(Color.white)
+    }
+
+    private var resumeProfileTable: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    resumeProfileRow(
+                        title: "氏名",
+                        value: [meta.lastName, meta.firstName].filter { !$0.isEmpty }.joined(separator: " ")
+                    )
+                    resumeProfileRow(
+                        title: "ふりがな",
+                        value: [meta.lastNameKana, meta.firstNameKana].filter { !$0.isEmpty }.joined(separator: " ")
+                    )
+                    resumeProfileRow(title: "メール", value: meta.email)
+                    resumeProfileRow(
+                        title: "生年月日・性別",
+                        value: [
+                            meta.birthDate.map { "生年月日：\(ResumeFormatters.date.string(from: $0))" } ?? "",
+                            meta.gender == .unspecified ? "" : "性別：\(meta.gender.displayName)"
+                        ].filter { !$0.isEmpty }.joined(separator: "\n")
+                    )
+                    resumeProfileRow(
+                        title: "現住所",
+                        value: [
+                            meta.postalCode.isEmpty ? "" : "〒\(meta.postalCode)",
+                            [meta.prefecture, meta.city, meta.streetAddress].filter { !$0.isEmpty }.joined()
+                        ].filter { !$0.isEmpty }.joined(separator: "\n")
+                    )
+                    resumeProfileRow(
+                        title: "電話番号",
+                        value: [
+                            meta.homePhone.isEmpty ? "" : "自宅: \(meta.homePhone)",
+                            meta.mobilePhone.isEmpty ? "" : "携帯: \(meta.mobilePhone)"
+                        ].filter { !$0.isEmpty }.joined(separator: "\n")
+                    )
+                }
+                .frame(maxWidth: .infinity)
+                resumePhotoCell
+            }
+        }
+        .overlay(Rectangle().stroke(lineColor, lineWidth: 1))
+    }
+
+    private func resumeProfileRow(title: String, value: String) -> some View {
+        HStack(spacing: 0) {
+            resumeHeaderCell(title)
+            resumeValueCell(value)
+        }
+        .frame(maxWidth: .infinity, minHeight: rowMinHeight)
+        .overlay(Rectangle().stroke(lineColor, lineWidth: 1))
+        .overlay {
+            HStack(spacing: 0) {
+                Color.clear.frame(width: labelWidth)
+                Rectangle()
+                    .fill(lineColor)
+                    .frame(width: 1)
+                Spacer(minLength: 0)
+            }
+        }
+    }
+
+    private var resumePhotoCell: some View {
+        ZStack {
+            Color.white
+            if !meta.profilePhotoData.isEmpty {
+#if os(iOS)
+                if let image = cachedUIImage(from: meta.profilePhotoData, maxPixelSize: 480, kind: "resume-photo") {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 130, height: 170)
+                }
+#else
+                if let image = cachedNSImage(from: meta.profilePhotoData, maxPixelSize: 480, kind: "resume-photo") {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 130, height: 170)
+                }
+#endif
+            }
+        }
+        .frame(width: photoWidth, height: rowMinHeight * 6)
+        .overlay(Rectangle().stroke(lineColor, lineWidth: 1))
+    }
+
+    private func resumeHeaderCell(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 8)
+            .frame(minWidth: labelWidth, maxWidth: labelWidth, minHeight: rowMinHeight, alignment: .leading)
+            .background(Color.gray.opacity(0.12))
+    }
+
+    private func resumeValueCell(_ text: String) -> some View {
+        Text(text.isEmpty ? " " : text)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, minHeight: rowMinHeight, alignment: .leading)
+    }
+
+    private func resumeTextSection(title: String, text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .background(Color.gray.opacity(0.18))
+            Text(text.isEmpty ? " " : text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct WorkHistoryDocumentPage: View {
+    @Query private var appMeta: [AppMeta]
+    @Query private var entries: [HistoryEntryModel]
+    @State private var selectedRow: ResumeHistoryRow?
+    @State private var exportErrorMessage: String?
+#if os(iOS)
+    @State private var shareURL: URL?
+#endif
+
+    private var meta: AppMeta {
+        appMeta.first ?? AppMeta()
+    }
+
+    private var workRows: [ResumeHistoryRow] {
+        entries
+            .filter { $0.category?.defaultKey == "employment" || $0.categoryDefaultKeySnapshot == "employment" }
+            .sorted { $0.startDate > $1.startDate }
+            .map { entry in
+                let category = entry.category
+                let title = resumeValue("会社名", entry: entry, category: category)
+                let firstLine = [
+                    resumeValue("支社名", entry: entry, category: category),
+                    resumeValue("部署名", entry: entry, category: category),
+                    resumeValue("役職", entry: entry, category: category)
+                ]
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "　")
+
+                return ResumeHistoryRow(
+                    kind: .employment,
+                    period: resumePeriodText(entry),
+                    title: title.isEmpty ? entry.primaryText(category: category) : title,
+                    firstLine: firstLine,
+                    department: resumeValue("部署名", entry: entry, category: category),
+                    position: resumeValue("役職", entry: entry, category: category),
+                    summary: resumeValue("経歴（簡素）", entry: entry, category: category),
+                    appeal: resumeValue("経歴付加情報・アピールポイント", entry: entry, category: category),
+                    educationDetail: ""
+                )
+            }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                WorkHistoryDocumentView(
+                    meta: meta,
+                    rows: workRows,
+                    onShowDetail: { selectedRow = $0 }
+                )
+                .padding(.horizontal, 24)
+            }
+            .frame(maxWidth: 980)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 18)
+            .padding(.bottom, 24)
+        }
+        .navigationTitle("職務履歴書")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    exportPDF()
+                } label: {
+                    Label("職務履歴書（PDF）", systemImage: "arrow.down.doc")
+                }
+            }
+        }
+        .sheet(item: $selectedRow) { row in
+            ResumeDetailSheet(row: row)
+        }
+        .alert("PDFの作成に失敗しました", isPresented: Binding(
+            get: { exportErrorMessage != nil },
+            set: { if !$0 { exportErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportErrorMessage ?? "")
+        }
+#if os(iOS)
+        .sheet(isPresented: Binding(
+            get: { shareURL != nil },
+            set: { if !$0 { shareURL = nil } }
+        )) {
+            if let shareURL {
+                ActivityShareView(items: [shareURL])
+            }
+        }
+#endif
+    }
+
+    private func exportPDF() {
+        guard let data = makePDFData() else {
+            exportErrorMessage = "PDFデータを作成できませんでした。"
+            return
+        }
+#if os(macOS)
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.nameFieldStringValue = "MyHistory-WorkHistory.pdf"
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url)
+            } catch {
+                exportErrorMessage = error.localizedDescription
+            }
+        }
+#else
+        do {
+            let url = FileManager.default.temporaryDirectory
+                .appendingPathComponent("MyHistory-WorkHistory-\(Int(Date().timeIntervalSince1970)).pdf")
+            try data.write(to: url, options: [.atomic])
+            shareURL = url
+        } catch {
+            exportErrorMessage = error.localizedDescription
+        }
+#endif
+    }
+
+    @MainActor
+    private func makePDFData() -> Data? {
+        let width: CGFloat = 794
+        let renderer = ImageRenderer(
+            content: WorkHistoryDocumentView(
+                meta: meta,
+                rows: workRows,
+                onShowDetail: nil
+            )
+            .frame(width: width, alignment: .top)
+            .background(Color.white)
+        )
+        renderer.scale = 2
+
+        let data = NSMutableData()
+        renderer.render { size, renderInContext in
+            var mediaBox = CGRect(origin: .zero, size: size)
+            guard let consumer = CGDataConsumer(data: data as CFMutableData),
+                  let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+                return
+            }
+            context.beginPDFPage(nil)
+            renderInContext(context)
+            context.endPDFPage()
+            context.closePDF()
+        }
+        return data as Data
+    }
+}
+
+private struct WorkHistoryDocumentView: View {
+    var meta: AppMeta
+    var rows: [ResumeHistoryRow]
+    var onShowDetail: ((ResumeHistoryRow) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("職務経歴書")
+                .font(.title3.weight(.bold))
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 4)
+
+            HStack {
+                Spacer()
+                Text([meta.lastName, meta.firstName].filter { !$0.isEmpty }.joined(separator: " "))
+                    .font(.system(size: 12, weight: .semibold))
+            }
+
+            workSectionTitle("職務経歴")
+
+            ForEach(rows, id: \.id) { row in
+                WorkHistoryRowCard(row: row, onShowDetail: onShowDetail)
+            }
+
+            workSectionTitle("自己PR")
+            workTextBlock(meta.selfPR)
+
+            workSectionTitle("資格・特技")
+            workTextBlock(meta.qualifications)
+
+            workSectionTitle("活かせる経験・知識・技術等")
+            workTextBlock(meta.experienceKnowledge)
+        }
+        .font(.system(size: 12))
+        .padding(16)
+        .background(Color.white)
+    }
+
+    private func workSectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.88))
+    }
+
+    private func workTextBlock(_ text: String) -> some View {
+        Text(text.isEmpty ? " " : text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .lineLimit(nil)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.bottom, 6)
+    }
+}
+
+private struct WorkHistoryRowCard: View {
+    var row: ResumeHistoryRow
+    var onShowDetail: ((ResumeHistoryRow) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(row.title)
+                        .font(.system(size: 13, weight: .bold))
+                    Text(row.firstLine)
+                        .font(.system(size: 11))
+                    Text(row.period)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                if let onShowDetail {
+                    Button("アピールポイント") {
+                        onShowDetail(row)
+                    }
+                    .font(.system(size: 11))
+                    .buttonStyle(.bordered)
+                }
+            }
+
+            if !row.summary.isEmpty {
+                workDetailText(title: "職務内容", text: row.summary)
+            }
+        }
+        .padding(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 2)
+                .stroke(Color.gray.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private func workDetailText(title: String, text: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text("\(title)：")
+                .font(.system(size: 11, weight: .bold))
+            Text(text)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct ResumeSectionTable: View {
+    var title: String
+    var rows: [ResumeHistoryRow]
+    var onShowDetail: ((ResumeHistoryRow) -> Void)?
+    private let periodWidth: CGFloat = 130
+    private let detailWidth: CGFloat = 70
+    private let rowMinHeight: CGFloat = 40
+    private let lineColor = Color.gray.opacity(0.35)
+    private var showsDetailColumn: Bool {
+        onShowDetail != nil
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Text(title)
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Color.black.opacity(0.88))
+
+            ForEach(rows, id: \.id) { row in
+                HStack(spacing: 0) {
+                    Text(row.period)
+                        .padding(6)
+                        .frame(minWidth: periodWidth, maxWidth: periodWidth, minHeight: rowMinHeight, alignment: .leading)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(row.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !row.firstLine.isEmpty {
+                            Text(row.firstLine)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, minHeight: rowMinHeight, alignment: .leading)
+                    .padding(6)
+                    if let onShowDetail {
+                        Button("詳細") {
+                            onShowDetail(row)
+                        }
+                        .font(.system(size: 11))
+                        .buttonStyle(.bordered)
+                        .frame(minWidth: detailWidth, maxWidth: detailWidth, minHeight: rowMinHeight)
+                    }
+                }
+                .font(.system(size: 11))
+                .frame(maxWidth: .infinity)
+                .overlay(Rectangle().stroke(lineColor, lineWidth: 1))
+                .overlay {
+                    HStack(spacing: 0) {
+                        Color.clear.frame(width: periodWidth)
+                        Rectangle()
+                            .fill(lineColor)
+                            .frame(width: 1)
+                        Spacer(minLength: 0)
+                        if showsDetailColumn {
+                            Rectangle()
+                                .fill(lineColor)
+                                .frame(width: 1)
+                            Color.clear.frame(width: detailWidth)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ResumeDetailSheet: View {
+    var row: ResumeHistoryRow
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    resumeDetailLine("期間", row.period)
+                    if row.kind == .employment {
+                        resumeDetailLine("部署", [row.firstLine, row.department].filter { !$0.isEmpty }.joined(separator: "　"))
+                        resumeDetailLine("役職", row.position)
+                        resumeDetailBlock("職務内容", row.summary)
+                        resumeDetailBlock("職務アピールポイント", row.appeal)
+                    } else {
+                        resumeDetailLine("学校", row.title)
+                        resumeDetailLine("区分", row.firstLine)
+                        resumeDetailBlock("学んだ事", row.educationDetail)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle(row.kind == .employment ? "\(row.title) アピールポイント" : "\(row.title) 詳細")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("閉じる") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func resumeDetailLine(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 4) {
+            Text("\(title)：")
+                .fontWeight(.bold)
+            Text(value.isEmpty ? "-" : value)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func resumeDetailBlock(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("\(title)：")
+                .fontWeight(.bold)
+            Text(value.isEmpty ? "-" : value)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct ResumeHistoryRow: Identifiable {
+    enum Kind {
+        case education
+        case employment
+    }
+
+    var id = UUID()
+    var kind: Kind
+    var period: String
+    var title: String
+    var firstLine: String
+    var department: String
+    var position: String
+    var summary: String
+    var appeal: String
+    var educationDetail: String
+}
+
+private enum ResumeFormatters {
+    static let month: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy/MM"
+        return formatter
+    }()
+
+    static let date: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter
+    }()
+}
+
+private func resumePeriodText(_ entry: HistoryEntryModel) -> String {
+    guard !entry.dateUnknown else { return "年月不明" }
+    let start = ResumeFormatters.month.string(from: entry.startDate)
+    let end = entry.isOngoing ? "継続中" : ResumeFormatters.month.string(from: entry.endDate)
+    return "\(start)〜\(end)"
+}
+
+private func resumeValue(_ fieldName: String, entry: HistoryEntryModel, category: CategoryModel?) -> String {
+    guard let category,
+          let field = category.orderedFields().first(where: { $0.name == fieldName }),
+          let value = displayValue(for: field, entry: entry) else {
+        return entry.valuesByNameSnapshot()[fieldName]?.stringValue ?? ""
+    }
+    return value
+}
+
 private func displayTexts(for entry: HistoryEntryModel, category: CategoryModel?) -> [String] {
     guard let category else { return [] }
     let ids = category.displayFieldIDs()
@@ -5277,6 +6100,23 @@ private struct CategorySettingsView: View {
                 didSeedDefaults: meta.didSeedDefaults,
                 lastSeedAt: meta.lastSeedAt,
                 ownerName: meta.ownerName,
+                lastNameKana: meta.lastNameKana,
+                firstNameKana: meta.firstNameKana,
+                lastName: meta.lastName,
+                firstName: meta.firstName,
+                postalCode: meta.postalCode,
+                prefecture: meta.prefecture,
+                city: meta.city,
+                streetAddress: meta.streetAddress,
+                homePhone: meta.homePhone,
+                mobilePhone: meta.mobilePhone,
+                email: meta.email,
+                genderRaw: meta.genderRaw,
+                workSummary: meta.workSummary,
+                qualifications: meta.qualifications,
+                experienceKnowledge: meta.experienceKnowledge,
+                selfPR: meta.selfPR,
+                profilePhotoData: meta.profilePhotoData,
                 birthDate: meta.birthDate,
                 bloodTypeRaw: meta.bloodTypeRaw,
                 customFieldTypeOptionsData: meta.customFieldTypeOptionsData
@@ -5286,6 +6126,23 @@ private struct CategorySettingsView: View {
             didSeedDefaults: false,
             lastSeedAt: nil,
             ownerName: "",
+            lastNameKana: "",
+            firstNameKana: "",
+            lastName: "",
+            firstName: "",
+            postalCode: "",
+            prefecture: "",
+            city: "",
+            streetAddress: "",
+            homePhone: "",
+            mobilePhone: "",
+            email: "",
+            genderRaw: Gender.unspecified.rawValue,
+            workSummary: "",
+            qualifications: "",
+            experienceKnowledge: "",
+            selfPR: "",
+            profilePhotoData: Data(),
             birthDate: nil,
             bloodTypeRaw: BloodType.unknown.rawValue,
             customFieldTypeOptionsData: Data()
@@ -5841,6 +6698,23 @@ private struct CategorySettingsView: View {
             target.didSeedDefaults = meta.didSeedDefaults
             target.lastSeedAt = meta.lastSeedAt
             target.ownerName = meta.ownerName
+            target.lastNameKana = meta.lastNameKana
+            target.firstNameKana = meta.firstNameKana
+            target.lastName = meta.lastName
+            target.firstName = meta.firstName
+            target.postalCode = meta.postalCode
+            target.prefecture = meta.prefecture
+            target.city = meta.city
+            target.streetAddress = meta.streetAddress
+            target.homePhone = meta.homePhone
+            target.mobilePhone = meta.mobilePhone
+            target.email = meta.email
+            target.genderRaw = meta.genderRaw
+            target.workSummary = meta.workSummary
+            target.qualifications = meta.qualifications
+            target.experienceKnowledge = meta.experienceKnowledge
+            target.selfPR = meta.selfPR
+            target.profilePhotoData = meta.profilePhotoData
             target.birthDate = meta.birthDate
             target.bloodTypeRaw = meta.bloodTypeRaw
             target.customFieldTypeOptionsData = meta.customFieldTypeOptionsData
@@ -5966,6 +6840,9 @@ private struct PersonalSettingsView: View {
 
     @State private var didEnsureMeta = false
     @State private var hasBirthDate = false
+#if os(iOS)
+    @State private var selectedProfilePhotoItem: PhotosPickerItem?
+#endif
 
     private var meta: AppMeta? {
         appMeta.first
@@ -5976,18 +6853,17 @@ private struct PersonalSettingsView: View {
             if let meta {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
-                        HStack(spacing: 12) {
-                            Text("氏名")
-                                .font(.headline)
-                            TextField("氏名", text: Binding(
-                                get: { meta.ownerName },
-                                set: {
-                                    meta.ownerName = $0
-                                    persistMeta()
-                                }
-                            ))
-                            .textFieldStyle(.roundedBorder)
+                        HStack(alignment: .top, spacing: 24) {
+                            personalTextField("氏よみ", text: stringBinding(meta, \.lastNameKana))
+                            personalTextField("名よみ", text: stringBinding(meta, \.firstNameKana))
                         }
+
+                        HStack(alignment: .top, spacing: 24) {
+                            personalTextField("氏", text: stringBinding(meta, \.lastName, syncOwnerName: true))
+                            personalTextField("名", text: stringBinding(meta, \.firstName, syncOwnerName: true))
+                        }
+
+                        profilePhotoSection(meta: meta)
 
                         VStack(alignment: .leading, spacing: 10) {
                             Toggle("生年月日を設定", isOn: $hasBirthDate)
@@ -6007,6 +6883,21 @@ private struct PersonalSettingsView: View {
                         }
 
                         HStack(spacing: 12) {
+                            Text("性別")
+                                .font(.headline)
+                            Picker("性別", selection: Binding(
+                                get: { meta.gender },
+                                set: {
+                                    meta.gender = $0
+                                    persistMeta()
+                                }
+                            )) {
+                                ForEach(Gender.allCases) { gender in
+                                    Text(gender.displayName).tag(gender)
+                                }
+                            }
+                            .pickerStyle(.menu)
+
                             Text("血液型")
                                 .font(.headline)
                             Picker("血液型", selection: Binding(
@@ -6022,11 +6913,29 @@ private struct PersonalSettingsView: View {
                             }
                             .pickerStyle(.menu)
                         }
+
+                        personalTextField("郵便番号（自動入力対応）", text: stringBinding(meta, \.postalCode))
+                        personalTextField("都道府県", text: stringBinding(meta, \.prefecture))
+                        personalTextField("市区町村", text: stringBinding(meta, \.city))
+                        personalTextField("それ以下の住所", text: stringBinding(meta, \.streetAddress))
+                        personalTextField("自宅電話番号", text: stringBinding(meta, \.homePhone))
+                        personalTextField("携帯電話番号", text: stringBinding(meta, \.mobilePhone))
+                        personalTextField("メール", text: stringBinding(meta, \.email))
+                        personalTextArea("職務要約", text: stringBinding(meta, \.workSummary), minHeight: 110)
+                        personalTextArea("資格・特技", text: stringBinding(meta, \.qualifications), minHeight: 110)
+                        personalTextArea("活かせる経験・知識・技術等", text: stringBinding(meta, \.experienceKnowledge), minHeight: 130)
+                        personalTextArea("自己PR", text: stringBinding(meta, \.selfPR), minHeight: 130)
                     }
-                    .font(.title3)
-                    .frame(maxWidth: 400, alignment: .leading)
+                    .frame(maxWidth: 980, alignment: .leading)
                     .padding(24)
                 }
+#if os(iOS)
+                .onChange(of: selectedProfilePhotoItem) { _, newItem in
+                    Task {
+                        await loadProfilePhoto(newItem, into: meta)
+                    }
+                }
+#endif
             } else {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -6058,8 +6967,175 @@ private struct PersonalSettingsView: View {
             modelContext.insert(newMeta)
             persistMeta()
         }
+        backfillSplitNameIfNeeded()
         hasBirthDate = meta?.birthDate != nil
     }
+
+    private func backfillSplitNameIfNeeded() {
+        guard let meta else { return }
+        guard meta.lastName.isEmpty, meta.firstName.isEmpty, !meta.ownerName.isEmpty else { return }
+        let parts = meta.ownerName.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if parts.count >= 2 {
+            meta.lastName = parts[0]
+            meta.firstName = parts.dropFirst().joined(separator: " ")
+        } else {
+            meta.lastName = meta.ownerName
+        }
+        persistMeta()
+    }
+
+    private func stringBinding(
+        _ meta: AppMeta,
+        _ keyPath: ReferenceWritableKeyPath<AppMeta, String>,
+        syncOwnerName: Bool = false
+    ) -> Binding<String> {
+        Binding(
+            get: { meta[keyPath: keyPath] },
+            set: { newValue in
+                meta[keyPath: keyPath] = newValue
+                if syncOwnerName {
+                    updateOwnerName(meta)
+                }
+                persistMeta()
+            }
+        )
+    }
+
+    private func updateOwnerName(_ meta: AppMeta) {
+        meta.ownerName = [meta.lastName, meta.firstName]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private func personalTextField(_ title: String, text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.headline)
+            TextField(title, text: text)
+                .textFieldStyle(.roundedBorder)
+        }
+    }
+
+    private func personalTextArea(_ title: String, text: Binding<String>, minHeight: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.headline)
+            TextEditor(text: text)
+                .font(.body)
+                .frame(minHeight: minHeight)
+                .padding(4)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                )
+        }
+    }
+
+    private func profilePhotoSection(meta: AppMeta) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("掲載用写真")
+                .font(.headline)
+
+            profilePhotoPreview(meta.profilePhotoData)
+
+            HStack(spacing: 8) {
+#if os(iOS)
+                PhotosPicker(selection: $selectedProfilePhotoItem, matching: .images) {
+                    Text("ファイルを選択")
+                }
+                .buttonStyle(.bordered)
+#else
+                Button("ファイルを選択") {
+                    selectProfilePhoto(for: meta)
+                }
+                .buttonStyle(.bordered)
+#endif
+                Text(meta.profilePhotoData.isEmpty ? "選択されていません" : "選択済み")
+                    .foregroundStyle(.secondary)
+
+                if !meta.profilePhotoData.isEmpty {
+                    Button("削除", role: .destructive) {
+                        meta.profilePhotoData = Data()
+                        persistMeta()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func profilePhotoPreview(_ data: Data) -> some View {
+        if data.isEmpty {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.12))
+                .frame(width: 160, height: 200)
+                .overlay {
+                    Image(systemName: "person.crop.rectangle")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                }
+        } else {
+#if os(iOS)
+            if let image = cachedUIImage(from: data, maxPixelSize: 480, kind: "profile-photo") {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 160, height: 200)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                    )
+            }
+#else
+            if let image = cachedNSImage(from: data, maxPixelSize: 480, kind: "profile-photo") {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 160, height: 200)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                    )
+            }
+#endif
+        }
+    }
+
+#if os(iOS)
+    @MainActor
+    private func loadProfilePhoto(_ item: PhotosPickerItem?, into meta: AppMeta) async {
+        guard let item,
+              let data = try? await item.loadTransferable(type: Data.self) else {
+            return
+        }
+        meta.profilePhotoData = compressImageData(data) ?? data
+        persistMeta()
+    }
+#endif
+
+#if os(macOS)
+    private func selectProfilePhoto(for meta: AppMeta) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK,
+                  let url = panel.url,
+                  let data = try? Data(contentsOf: url) else {
+                return
+            }
+            DispatchQueue.main.async {
+                meta.profilePhotoData = compressImageData(data) ?? data
+                persistMeta()
+            }
+        }
+    }
+#endif
 
     private func persistMeta() {
         do {
