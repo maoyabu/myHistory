@@ -63,7 +63,8 @@ async function main() {
     const genres = parseGenres(values.genre);
     const scopes = parseScopes(values.scope);
     targets = [];
-    for (let year = fromYear; year <= toYear; year++) {
+    // Newest year first, going back in time.
+    for (let year = toYear; year >= fromYear; year--) {
       for (const genre of genres) for (const scope of scopes) targets.push({ year, genre, scope });
     }
   }

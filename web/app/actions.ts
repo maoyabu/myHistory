@@ -7,7 +7,7 @@ import { collectEvents, describeTarget, type CollectTarget } from "@/lib/collect
 import { db } from "@/lib/db";
 import { GENRE_KEYS, isGenreKey, isScopeKey, isStatusKey, SCOPES, type GenreKey, type ScopeKey } from "@/lib/genres";
 import { canDispatch, dispatchWorkflow } from "@/lib/github";
-import { getSettings, isModelKey, saveSettings } from "@/lib/settings";
+import { getSettings, isModelKey, saveCreditBalance, saveSettings } from "@/lib/settings";
 
 const COLLECT_WORKFLOW = "collect-world-events.yml";
 const PUBLISH_WORKFLOW = "publish-world-events.yml";
@@ -154,7 +154,8 @@ export async function startCollect(formData: FormData) {
   }
 
   const targets: CollectTarget[] = [];
-  for (let year = fromYear; year <= toYear; year++) {
+  // Newest year first, going back in time.
+  for (let year = toYear; year >= fromYear; year--) {
     for (const genre of genres) for (const scope of scopes) targets.push({ year, genre, scope });
   }
 
@@ -251,6 +252,20 @@ export async function saveCollectorSettings(formData: FormData) {
   revalidatePath("/settings");
   revalidatePath("/collect");
   redirect(`/settings?message=${message}`);
+}
+
+/** Records the Claude API credit balance read in the Console (blank clears it). */
+export async function saveCreditBalanceAction(formData: FormData) {
+  try {
+    const raw = String(formData.get("creditBalanceUsd") ?? "").trim().replace(/[$,]/g, "");
+    const usd = raw === "" ? null : Number(raw);
+    if (usd != null && !(Number.isFinite(usd) && usd >= 0)) throw new Error("残高はドルの数値で入力してください。");
+    await saveCreditBalance(usd);
+  } catch (error) {
+    redirect(`/settings?error=${encodeURIComponent(error instanceof Error ? error.message : String(error))}`);
+  }
+  revalidatePath("/", "layout");
+  redirect("/settings?message=credit");
 }
 
 // ---- Publishing ----

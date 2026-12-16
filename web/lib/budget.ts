@@ -113,3 +113,34 @@ export async function assertBudgetForRun(settings: CollectorSettings): Promise<v
 }
 
 export class BudgetExceededError extends Error {}
+
+export type CreditStatus = {
+  /** Balance entered from the Console. */
+  recordedUSD: number;
+  recordedAt: string;
+  /** Estimated spend of collection runs since the balance was recorded. */
+  spentSinceUSD: number;
+  runsSince: number;
+  /** recordedUSD - spentSinceUSD (estimate; can go below zero). */
+  balanceUSD: number;
+};
+
+/**
+ * Claude API credit balance. The API has no balance endpoint, so this starts from the balance the
+ * user read in the Console and subtracts the estimated cost of the runs made since then.
+ * Usage outside this tool (Claude Code, other apps) on the same organization is not included.
+ */
+export async function getCreditStatus(settings: CollectorSettings): Promise<CreditStatus | null> {
+  if (settings.creditBalanceUsd == null || !settings.creditBalanceAt) return null;
+  const runs = await fetchAll<CollectionRunRow>((from, to) =>
+    db().from("collection_runs").select("*").gte("started_at", settings.creditBalanceAt as string).range(from, to),
+  );
+  const spentSinceUSD = runs.reduce((sum, run) => sum + (estimateRunCostUSD(run) ?? 0), 0);
+  return {
+    recordedUSD: settings.creditBalanceUsd,
+    recordedAt: settings.creditBalanceAt,
+    spentSinceUSD,
+    runsSince: runs.length,
+    balanceUSD: settings.creditBalanceUsd - spentSinceUSD,
+  };
+}

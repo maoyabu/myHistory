@@ -1,5 +1,5 @@
-import { saveCollectorSettings } from "../actions";
-import { getBudgetStatus } from "@/lib/budget";
+import { saveCollectorSettings, saveCreditBalanceAction } from "../actions";
+import { getBudgetStatus, getCreditStatus } from "@/lib/budget";
 import { GENRES, SCOPES } from "@/lib/genres";
 import { getSettings, MODELS } from "@/lib/settings";
 
@@ -13,6 +13,7 @@ export default async function SettingsPage({
   const { message, error } = await searchParams;
   const settings = await getSettings();
   const budget = await getBudgetStatus(settings);
+  const credit = await getCreditStatus(settings);
   const yen = (usd: number) => `${Math.round(usd * settings.usdJpyRate).toLocaleString()}円`;
   const currentYear = new Date().getFullYear();
   const overBudget = budget.projectedMonthlyUSD > budget.budgetUSD;
@@ -22,6 +23,7 @@ export default async function SettingsPage({
     <>
       <h1>収集設定</h1>
       {message === "saved" && <div className="notice">設定を保存しました。次の収集から反映されます。</div>}
+      {message === "credit" && <div className="notice">Claude API の残高を登録しました。</div>}
       {error && <div className="notice error">{error}</div>}
       {!settings.stored && (
         <div className="notice error">
@@ -55,6 +57,33 @@ export default async function SettingsPage({
           </p>
         )}
       </div>
+
+      <form action={saveCreditBalanceAction} className="card" id="credit">
+        <h2 style={{ marginTop: 0 }}>Claude API の残高</h2>
+        {credit ? (
+          <div className="stats" style={{ flexWrap: "wrap" }}>
+            <span>現在の残高（推定）: <strong>約${credit.balanceUSD.toFixed(2)}</strong>（約{yen(credit.balanceUSD)}）</span>
+            <span className="muted">
+              {new Date(credit.recordedAt).toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })} に登録した ${credit.recordedUSD.toFixed(2)}
+              − その後の収集 {credit.runsSince}回分 約${credit.spentSinceUSD.toFixed(2)}
+            </span>
+          </div>
+        ) : (
+          <p className="muted" style={{ marginTop: 0 }}>まだ登録されていません。</p>
+        )}
+        <p className="muted">
+          Claude API には残高を取得する仕組みがないため、Claude Console の <strong>Billing</strong> に表示されている残高（Credit balance）をここに入力してください。
+          以降は収集のたびに推定費用を差し引いて、画面右上に表示します。チャージしたときや、ずれてきたときは入力し直してください。
+          Claude Code など、この管理画面以外で同じ組織の API を使った分は差し引かれません。
+        </p>
+        <div className="row">
+          <label className="field">
+            <span>Console の残高（ドル、空欄で登録解除）</span>
+            <input type="number" name="creditBalanceUsd" min={0} step="0.01" defaultValue={credit ? credit.balanceUSD.toFixed(2) : ""} style={{ width: 140 }} />
+          </label>
+          <button type="submit">今の残高として登録</button>
+        </div>
+      </form>
 
       <form action={saveCollectorSettings} className="card">
         <h2 style={{ marginTop: 0 }}>5）予算（最優先）</h2>
@@ -93,7 +122,7 @@ export default async function SettingsPage({
             <input type="number" name="maxEventsPerRun" required min={1} max={20} defaultValue={settings.maxEventsPerRun} style={{ width: 100 }} />
           </label>
         </div>
-        <p className="muted">定期収集が対象にする範囲（1回 = 下の範囲の中の「1つの年 × 1つのジャンル × 国内または海外」）</p>
+        <p className="muted">定期収集が対象にする範囲（1回 = 下の範囲の中の「1つの年 × 1つのジャンル × 国内または海外」）。新しい年から古い年へさかのぼって順に収集します。</p>
         <div className="row">
           <label className="field">
             <span>開始年</span>

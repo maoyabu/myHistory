@@ -36,6 +36,9 @@ export type CollectorSettings = {
   refreshDays: number;
   /** Prompt caching on Claude requests (cuts the cost of re-reading search results). */
   promptCache: boolean;
+  /** Claude API credit balance (USD) as read in the Console, and when it was recorded. */
+  creditBalanceUsd: number | null;
+  creditBalanceAt: string | null;
   /** false when the settings table does not exist yet (defaults are in use). */
   stored: boolean;
 };
@@ -53,6 +56,8 @@ export const DEFAULT_SETTINGS: CollectorSettings = {
   scopes: SCOPES.map((s) => s.key),
   refreshDays: 30,
   promptCache: true,
+  creditBalanceUsd: null,
+  creditBalanceAt: null,
   stored: false,
 };
 
@@ -70,6 +75,8 @@ type SettingsRow = {
   refresh_days: number;
   /** Missing until the column is added (older schema). */
   prompt_cache?: boolean | null;
+  credit_balance_usd?: number | string | null;
+  credit_balance_at?: string | null;
 };
 
 export async function getSettings(): Promise<CollectorSettings> {
@@ -91,11 +98,15 @@ export async function getSettings(): Promise<CollectorSettings> {
     scopes: scopes.length ? scopes : DEFAULT_SETTINGS.scopes,
     refreshDays: data.refresh_days,
     promptCache: data.prompt_cache ?? DEFAULT_SETTINGS.promptCache,
+    creditBalanceUsd: data.credit_balance_usd == null ? null : Number(data.credit_balance_usd),
+    creditBalanceAt: data.credit_balance_at ?? null,
     stored: true,
   };
 }
 
-export async function saveSettings(settings: Omit<CollectorSettings, "stored">): Promise<void> {
+type EditableSettings = Omit<CollectorSettings, "stored" | "creditBalanceUsd" | "creditBalanceAt">;
+
+export async function saveSettings(settings: EditableSettings): Promise<void> {
   const row = {
     id: 1,
     model: settings.model,
@@ -120,5 +131,21 @@ export async function saveSettings(settings: Omit<CollectorSettings, "stored">):
       );
     }
     throw new Error(`設定の保存に失敗しました: ${error.message}`);
+  }
+}
+
+/** Records the credit balance read in the Claude Console (null clears it). */
+export async function saveCreditBalance(usd: number | null): Promise<void> {
+  const { error } = await db()
+    .from("collector_settings")
+    .update({ credit_balance_usd: usd, credit_balance_at: usd == null ? null : new Date().toISOString() })
+    .eq("id", 1);
+  if (error) {
+    if (error.message.includes("credit_balance")) {
+      throw new Error(
+        "残高の保存に失敗しました: 残高用の列がありません。SQL Editor で最新の supabase/schema.sql の collector_settings の追加列（credit_balance_usd / credit_balance_at）を実行してください。",
+      );
+    }
+    throw new Error(`残高の保存に失敗しました: ${error.message}`);
   }
 }

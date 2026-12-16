@@ -86,6 +86,9 @@ create table if not exists collector_settings (
   updated_at timestamptz not null default now()
 );
 alter table collector_settings add column if not exists prompt_cache boolean not null default true;
+-- Claude API credit balance as read in the Console (the API has no balance endpoint).
+alter table collector_settings add column if not exists credit_balance_usd numeric;
+alter table collector_settings add column if not exists credit_balance_at timestamptz;
 insert into collector_settings (id) values (1) on conflict (id) do nothing;
 
 alter table world_events enable row level security;
