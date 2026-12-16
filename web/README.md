@@ -58,7 +58,7 @@ AI の出力のうち、指定年と異なるもの・登録済みと重複す�
 
 ## 収集
 
-- **定期**（`.github/workflows/collect-world-events.yml`、毎日 3:00 JST）: 今年分を30日ごとに更新し、残りは過去の年を新しい順に埋めていきます。
+- **定期**（`.github/workflows/collect-world-events.yml`、毎日 3:23 JST）: 今年分を30日ごとに更新し、残りは過去の年を新しい順に埋めていきます。
 - **手動**: 管理画面の「AI収集」、または
   ```bash
   npm run collect -- --year 1985 --to-year 1989 --genre sports,movie --scope domestic
@@ -68,7 +68,7 @@ AI の出力のうち、指定年と異なるもの・登録済みと重複す�
 
 ## 配信
 
-- `.github/workflows/publish-world-events.yml`（毎日 5:30 JST、または管理画面「今すぐ配信」/ Actions から手動実行）
+- `.github/workflows/publish-world-events.yml`（収集ワークフローの完了直後と、予備として毎日 5:47 JST。または管理画面「今すぐ配信」/ Actions から手動実行）
 - 出力先: `https://github.com/maoyabu/myhistory/releases/download/world-event-stock/MyHistory-WorldEventStock.json`
   （プレリリースなので、アプリ本体のリリースの「latest」には影響しません）
 - 配信内容は管理画面の `/stock` でプレビューできます。

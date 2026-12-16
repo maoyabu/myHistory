@@ -4,8 +4,14 @@ name: Publish world events
 # `world-event-stock` release, where the app downloads them.
 
 on:
+  # Right after the scheduled / manual collection finishes.
+  workflow_run:
+    workflows: ["Collect world events"]
+    types: [completed]
+  # Backup, in case the collection did not run (GitHub may delay or skip scheduled runs).
+  # Off the top of the hour, where GitHub's scheduler is most congested.
   schedule:
-    - cron: "30 20 * * *" # 05:30 JST daily
+    - cron: "47 20 * * *" # 05:47 JST daily
   workflow_dispatch:
 
 concurrency:

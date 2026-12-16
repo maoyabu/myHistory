@@ -31,7 +31,7 @@ export default async function PublishPage({
         <p className="muted">
           配信先: https://github.com/{repo}/releases/download/{STOCK_RELEASE_TAG}/{STOCK_FILE_NAME}
           <br />
-          配信は毎日 5:30 に自動で実行されます（<a href={actionsUrl()} target="_blank" rel="noreferrer">GitHub Actions</a>）。
+          配信は毎日、定期収集（3:23）が終わった直後と、予備の 5:47 に自動で実行されます（<a href={actionsUrl()} target="_blank" rel="noreferrer">GitHub Actions</a>）。
           {canDispatch() && " また、出来事を公開・公開取り消し・編集・削除すると、その場で自動的に配信されます。"}
         </p>
         <form action={startPublish} className="row">
