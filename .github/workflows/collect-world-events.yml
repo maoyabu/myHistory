@@ -1,0 +1,63 @@
+name: Collect world events
+
+# AI collection of world events into the Supabase stock (as drafts).
+# - schedule: picks targets automatically within the 収集設定 range, limited by the monthly budget
+# - workflow_dispatch: explicit targets (also started from the web admin)
+
+on:
+  schedule:
+    - cron: "0 18 * * *" # 03:00 JST daily
+  workflow_dispatch:
+    inputs:
+      year:
+        description: "開始年 (空なら定期実行と同じ自動選択)"
+        required: false
+      to_year:
+        description: "終了年"
+        required: false
+      genre:
+        description: "ジャンルキー (カンマ区切り) または all"
+        required: false
+        default: all
+      scope:
+        description: "domestic / international / all"
+        required: false
+        default: all
+
+concurrency:
+  group: collect-world-events
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: web
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Model, range, runs per day, search count and the monthly budget are read from the
+      # admin's 収集設定 page (Supabase table collector_settings).
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - name: Collect (scheduled)
+        if: github.event_name == 'schedule' || inputs.year == ''
+        run: npm run collect -- --scheduled
+      - name: Collect (manual)
+        if: github.event_name == 'workflow_dispatch' && inputs.year != ''
+        env:
+          IN_YEAR: ${{ inputs.year }}
+          IN_TO_YEAR: ${{ inputs.to_year }}
+          IN_GENRE: ${{ inputs.genre }}
+          IN_SCOPE: ${{ inputs.scope }}
+        run: |
+          npm run collect -- --year "$IN_YEAR" --to-year "${IN_TO_YEAR:-$IN_YEAR}" --genre "${IN_GENRE:-all}" --scope "${IN_SCOPE:-all}"

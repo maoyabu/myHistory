@@ -7,6 +7,7 @@ struct My_History_for_MacApp: App {
     private let modelContainer: ModelContainer
 
     init() {
+        CloudSyncMonitor.shared.start()
         modelContainer = Self.makeModelContainer()
     }
 
@@ -83,6 +84,13 @@ struct My_History_for_MacApp: App {
         WindowGroup {
             MacContentView()
                 .frame(minWidth: 900, minHeight: 700)
+        }
+        .modelContainer(modelContainer)
+
+        // Separate settings window (opened from the sidebar or ⌘,).
+        Settings {
+            AppSettingsView()
+                .appLockGate()
         }
         .modelContainer(modelContainer)
     }

@@ -1,0 +1,9 @@
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+.env*.local
+.vercel/
+MyHistory-WorldEventStock.json
+# App exports include personal data (appMeta); never commit them.
+MyHistory-WorldEvents*.json

@@ -14,6 +14,7 @@ struct My_HistoryApp: App {
     private let modelContainer: ModelContainer
 
     init() {
+        CloudSyncMonitor.shared.start()
         modelContainer = Self.makeModelContainer()
     }
 
@@ -55,7 +56,10 @@ struct My_HistoryApp: App {
     private static func makeConfiguration() -> ModelConfiguration {
 #if os(iOS)
         let storeURL = iPhoneStoreURL()
-        recoverOversizedStoreIfNeeded(storeURL: storeURL)
+        // A large WAL file is normal after big writes (e.g. restoring photos) and SQLite
+        // checkpoints it on its own. Moving the store aside here made the app start with
+        // 0 items and discarded changes that had not been uploaded to iCloud yet, so the
+        // oversized-store "recovery" is no longer run.
         return ModelConfiguration(
             "MyHistoryiPhone",
             url: storeURL,
@@ -78,35 +82,6 @@ struct My_HistoryApp: App {
             .appendingPathComponent("MyHistoryStore", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent("MyHistory.store")
-    }
-
-    private static func recoverOversizedStoreIfNeeded(storeURL: URL) {
-        let walURL = URL(fileURLWithPath: storeURL.path + "-wal")
-        let maxWALBytes = 64 * 1024 * 1024
-
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: walURL.path),
-              let walBytes = attributes[.size] as? NSNumber,
-              walBytes.intValue > maxWALBytes else {
-            return
-        }
-
-        let recoveryDirectory = storeURL.deletingLastPathComponent()
-            .appendingPathComponent("Recovered-\(Int(Date().timeIntervalSince1970))", isDirectory: true)
-        try? FileManager.default.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
-
-        let candidateURLs = [
-            storeURL,
-            walURL,
-            URL(fileURLWithPath: storeURL.path + "-shm")
-        ]
-
-        for fileURL in candidateURLs {
-            guard FileManager.default.fileExists(atPath: fileURL.path) else { continue }
-            let destinationURL = recoveryDirectory.appendingPathComponent(fileURL.lastPathComponent)
-            try? FileManager.default.moveItem(at: fileURL, to: destinationURL)
-        }
-
-        print("MyHistoryStoreRecovery: moved oversized iPhone store to \(recoveryDirectory.path)")
     }
 
     private static func recoverBrokenStoreIfNeeded(storeURL: URL) {

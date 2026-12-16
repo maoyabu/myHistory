@@ -9,6 +9,7 @@ import SwiftUI
 import SwiftData
 import ImageIO
 import UniformTypeIdentifiers
+import LocalAuthentication
 import Photos
 #if os(iOS)
 import PhotosUI
@@ -27,6 +28,9 @@ typealias PlatformImage = NSImage
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.scenePhase) private var scenePhase
+#if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+#endif
     @Query private var categories: [CategoryModel]
     @Query private var appMeta: [AppMeta]
 #if os(iOS)
@@ -39,6 +43,7 @@ struct ContentView: View {
     @State private var lastBackupAt: Date?
     @State private var lastDedupAt: Date?
     @State private var lastCategoryDedupAt: Date?
+    @State private var lastSyncDedupAt: Date?
     @State private var didStartAuditLog = false
     @State private var didBootstrapAutoBackupState = false
     @State private var listFilter: CategoryFilter = .all
@@ -140,6 +145,7 @@ struct ContentView: View {
 #endif
         }
         .id(viewResetID)
+        .appLockGate()
         .onAppear {
             seedDefaultsIfNeeded()
             bootstrapAutoBackupStateIfNeeded()
@@ -161,6 +167,7 @@ struct ContentView: View {
             didStartDefaultSeedLoop = true
             while !Task.isCancelled {
                 seedDefaultsIfNeeded()
+                removeSyncDuplicatesIfNeeded()
                 if shouldAutoBackup() {
                     performAutoBackup()
                     lastBackupAt = Date()
@@ -233,13 +240,16 @@ struct ContentView: View {
             Divider()
                 .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
 
+#if os(macOS)
+            // macOS: settings open in their own window (Settings scene).
             sidebarButton(
-                title: SidebarItem.personalSettings.title,
-                systemImage: SidebarItem.personalSettings.systemImage,
-                isSelected: currentItem == .personalSettings
+                title: SidebarItem.settings.title,
+                systemImage: SidebarItem.settings.systemImage,
+                isSelected: false
             ) {
-                currentItem = .personalSettings
+                openSettings()
             }
+#else
             sidebarButton(
                 title: SidebarItem.settings.title,
                 systemImage: SidebarItem.settings.systemImage,
@@ -247,6 +257,7 @@ struct ContentView: View {
             ) {
                 currentItem = .settings
             }
+#endif
         }
         .listStyle(.sidebar)
         .safeAreaPadding(.top, 6)
@@ -270,6 +281,27 @@ struct ContentView: View {
         }
     }
 
+    /// Automatically removes copies that iCloud sync brings in when another device restored
+    /// the same backup. Only groups with a deterministic winner (newest `restoreStamp`) are
+    /// resolved, so all devices keep the same copy.
+    private func removeSyncDuplicatesIfNeeded() {
+        guard CloudSyncMonitor.shared.isReadyForLocalRepairs else { return }
+        if let last = lastSyncDedupAt, Date().timeIntervalSince(last) < 60 {
+            return
+        }
+        lastSyncDedupAt = Date()
+        do {
+            let removed = try SyncIntegrity.removeDuplicates(in: modelContext, resolveTies: false)
+            if removed > 0 {
+                auditLog("SyncDedup", detail: "removed=\(removed)")
+                // Rebuild the view tree so no view keeps a reference to a deleted model.
+                viewResetID = UUID()
+            }
+        } catch {
+            auditLog("SyncDedupError", detail: error.localizedDescription)
+        }
+    }
+
     private func persistNow(_ reason: String) {
         do {
             try modelContext.save()
@@ -281,6 +313,8 @@ struct ContentView: View {
 
     private func shouldAutoBackup() -> Bool {
         guard didBootstrapAutoBackupState else { return false }
+        // Don't snapshot partially imported data.
+        guard CloudSyncMonitor.shared.isReadyForLocalRepairs else { return false }
         guard !categories.isEmpty || entryCount() > 0 else { return false }
 
         let estimatedBytes = BackupStore.estimatedPayloadBytes(categories: categories, entries: fetchAllEntries())
@@ -300,6 +334,9 @@ struct ContentView: View {
     }
 
     private func seedDefaultsIfNeeded() {
+        // Wait for the initial iCloud import; otherwise defaults/fields are created with new
+        // ids while the real ones are still downloading and get uploaded as duplicates.
+        guard CloudSyncMonitor.shared.isReadyForLocalRepairs else { return }
         resolveAppMetaConflicts()
         let meta = appMeta.first
         let defaults = DefaultCategoryFactory.defaultCategories()
@@ -846,7 +883,6 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
     case workHistory
     case timeline
     case search
-    case personalSettings
     case settings
 
     var id: String { rawValue }
@@ -854,9 +890,9 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .list:
-            return "MyHistory一覧"
+            return "じぶん年表一覧"
         case .unknownDates:
-            return "MyHistory（年月日不明）"
+            return "じぶん年表（年月日不明）"
         case .resume:
             return "履歴書"
         case .workHistory:
@@ -865,10 +901,8 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
             return "年表"
         case .search:
             return "検索"
-        case .personalSettings:
-            return "個人設定"
         case .settings:
-            return "システム設定"
+            return "設定"
         }
     }
 
@@ -886,8 +920,6 @@ private enum SidebarItem: String, CaseIterable, Identifiable {
             return "chart.xyaxis.line"
         case .search:
             return "magnifyingglass"
-        case .personalSettings:
-            return "person.crop.circle"
         case .settings:
             return "gearshape"
         }
@@ -904,7 +936,7 @@ private enum ListMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .standard:
-            return "MyHistory一覧"
+            return "じぶん年表一覧"
         case .smallCard:
             return "小カード"
         case .smallList:
@@ -1053,22 +1085,6 @@ private struct SidebarMenuView: View {
             Divider()
 
             Button {
-                onSelect(.personalSettings)
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: SidebarItem.personalSettings.systemImage)
-                        .frame(width: 18)
-                    Text(SidebarItem.personalSettings.title)
-                        .font(.subheadline)
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 0)
-                }
-                .padding(.vertical, 6)
-                .padding(.horizontal, 10)
-            }
-            .buttonStyle(.plain)
-
-            Button {
                 onSelect(.settings)
             } label: {
                 HStack(spacing: 10) {
@@ -1126,14 +1142,11 @@ private struct DetailRootView: View {
                 )
             case .search:
                 SearchPageView()
-            case .personalSettings:
-                PersonalSettingsView()
             case .settings:
-                CategorySettingsView(
-                    categories: categories,
-                    currentItem: $currentItem,
-                    listFilter: $selectedFilter
-                )
+                AppSettingsView(onDataReplaced: {
+                    currentItem = .list
+                    selectedFilter = .all
+                })
             }
         }
     }
@@ -1319,7 +1332,7 @@ private struct HistoryListView: View {
         }
         base
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle("My History")
+            .navigationTitle("じぶん年表")
 #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
 #endif
@@ -1503,7 +1516,7 @@ private struct HistoryListView: View {
             VStack(spacing: 8) {
                 HStack(spacing: 8) {
                     if isUnknownMode {
-                        Text("MyHistory（年月日不明）")
+                        Text("じぶん年表（年月日不明）")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.secondary)
                     } else {
@@ -1546,26 +1559,63 @@ private struct HistoryListView: View {
                 GeometryReader { proxy in
                     let listCardWidth = max(0, proxy.size.width - 32)
                     if listMode == .smallList {
-                        List {
-                            ForEach(visibleEntries, id: \.id) { entry in
-                                smallListRow(for: entry)
-                                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
-                                    .onAppear {
-                                        triggerAutoLoadMoreIfNeeded(currentEntryID: entry.id)
+#if os(macOS)
+                        // macOS: pinned year headers; rows scroll underneath.
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                                ForEach(entryYearGroups(visibleEntries, enabled: !isUnknownMode)) { group in
+                                    Section {
+                                        ForEach(group.entries, id: \.id) { entry in
+                                            smallListRow(for: entry)
+                                                .padding(.horizontal, 16)
+                                                .padding(.vertical, 6)
+                                                .onAppear {
+                                                    triggerAutoLoadMoreIfNeeded(currentEntryID: entry.id)
+                                                }
+                                            Divider()
+                                                .padding(.leading, 16)
+                                        }
+                                    } header: {
+                                        if let title = group.title {
+                                            YearDividerHeader(title: title)
+                                                .padding(.horizontal, 16)
+                                        }
                                     }
+                                }
                             }
-                            .onDelete(perform: deleteEntries)
+                        }
+#else
+                        List {
+                            ForEach(entryYearGroups(visibleEntries, enabled: !isUnknownMode)) { group in
+                                Section {
+                                    ForEach(group.entries, id: \.id) { entry in
+                                        smallListRow(for: entry)
+                                            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                            .onAppear {
+                                                triggerAutoLoadMoreIfNeeded(currentEntryID: entry.id)
+                                            }
+                                    }
+                                    .onDelete { offsets in
+                                        deleteEntries(offsets.map { group.entries[$0] })
+                                    }
+                                } header: {
+                                    if let title = group.title {
+                                        YearDividerHeader(title: title)
+                                    }
+                                }
+                            }
                         }
                         .listStyle(.plain)
                         .scrollContentBackground(.hidden)
-#if os(iOS)
                         .refreshable {
                             await manualSync()
                         }
 #endif
                     } else {
                         List {
-                            ForEach(visibleEntries, id: \.id) { entry in
+                            ForEach(entryYearGroups(visibleEntries, enabled: !isUnknownMode)) { group in
+                            Section {
+                            ForEach(group.entries, id: \.id) { entry in
                                 let category = entry.category
                                 let photoData = entry.photoDataList()
                                 let categoryName = category?.name ?? "未分類"
@@ -1625,7 +1675,15 @@ private struct HistoryListView: View {
                                     }
                                 }
                             }
-                            .onDelete(perform: deleteEntries)
+                            .onDelete { offsets in
+                                deleteEntries(offsets.map { group.entries[$0] })
+                            }
+                            } header: {
+                                if let title = group.title {
+                                    YearDividerHeader(title: title)
+                                }
+                            }
+                            }
                         }
                         .listStyle(.plain)
                         .scrollContentBackground(.hidden)
@@ -1756,8 +1814,8 @@ private struct HistoryListView: View {
         entry.category = category
     }
 
-    private func deleteEntries(at offsets: IndexSet) {
-        let idsToDelete = offsets.map { visibleEntries[$0].id }
+    private func deleteEntries(_ targets: [HistoryEntryModel]) {
+        let idsToDelete = targets.map { $0.id }
         idsToDelete.compactMap(fetchEntry).forEach { modelContext.delete($0) }
         loadedEntries.removeAll { idsToDelete.contains($0.id) }
         totalMatchingCount = max(0, totalMatchingCount - idsToDelete.count)
@@ -1789,6 +1847,7 @@ private struct TimelineView: View {
     @State private var addingEntry = false
     @State private var expandedEntryID: UUID?
     @State private var editingEntryID: UUID?
+    @State private var timelineContainerWidth: CGFloat = 0
     @State private var timelineAvailableWidth: CGFloat = 0
     @State private var selectedEntryForPhotos: HistoryEntryModel?
     @State private var photoPanelAssets: [PHAsset] = []
@@ -1804,13 +1863,58 @@ private struct TimelineView: View {
     @State private var lastAutoLoadAt: Date = .distantPast
     @State private var timelineSearchText: String = ""
     @State private var appliedTimelineSearchText: String = ""
+    @State private var expandedWorldEventID: String?
+    @State private var showingWorldEventFilter = false
+    @AppStorage(WorldEventFilterStorage.visibleKey) private var worldEventsVisible = true
+    @AppStorage(WorldEventFilterStorage.scopesKey) private var worldEventScopesRaw = WorldEventFilterStorage.defaultScopes
+    @AppStorage(WorldEventFilterStorage.genresKey) private var worldEventGenresRaw = WorldEventFilterStorage.defaultGenres
 
     private let labelWidth: CGFloat = 120
+
+    // MARK: World events (世の中の動き)
+
+    private var worldEventStore: WorldEventStockStore { .shared }
+
+    private var worldEventFilter: WorldEventFilter {
+        WorldEventFilter(
+            isVisible: worldEventsVisible,
+            scopes: Set(WorldEventFilterStorage.decode(worldEventScopesRaw).compactMap(WorldEventScope.init(rawValue:))),
+            genreKeys: WorldEventFilterStorage.decode(worldEventGenresRaw)
+        )
+    }
+
+    /// Years for which world events are shown. Follows the loaded personal entries so that
+    /// paging still works, and extends up to this year and back to the birth year.
+    private var worldEventYearRange: ClosedRange<Int> {
+        let currentYear = entryYear(Date())
+        let loadedYears = filteredEntries.map { entryYear($0.startDate) }
+        let birthYear = birthDate.map { entryYear($0) }
+        let lower: Int
+        if canLoadMoreEntries, let minLoaded = loadedYears.min() {
+            lower = minLoaded
+        } else {
+            lower = [birthYear, loadedYears.min()].compactMap { $0 }.min() ?? (currentYear - 30)
+        }
+        return min(lower, currentYear)...currentYear
+    }
+
+    private func worldEventsForYear(_ year: Int) -> [WorldEvent] {
+        let filter = worldEventFilter
+        guard filter.isVisible, worldEventYearRange.contains(year) else { return [] }
+        let keyword = normalizedSearchTerm(appliedTimelineSearchText)
+        return (worldEventStore.eventsByYear[year] ?? [])
+            .filter { filter.includes($0) && $0.matches(keyword: keyword) }
+            .sorted { $0.sortKey > $1.sortKey }
+    }
+
+    private var hasVisibleWorldEvents: Bool {
+        worldEventYearRange.contains { !worldEventsForYear($0).isEmpty }
+    }
     private let rowSpacing: CGFloat = 12
 
     private var isCompactLayout: Bool {
 #if os(iOS)
-        horizontalSizeClass == .compact
+        horizontalSizeClass == .compact || (timelineContainerWidth > 0 && timelineContainerWidth < 960)
 #else
         false
 #endif
@@ -1934,7 +2038,7 @@ private struct TimelineView: View {
             VStack(spacing: 0) {
                 timelineControlBar
 
-                if allFilteredEntries.isEmpty {
+                if allFilteredEntries.isEmpty && !hasVisibleWorldEvents {
                     VStack(spacing: 8) {
                         Image(systemName: "calendar.badge.exclamationmark")
                             .font(.title2)
@@ -1955,9 +2059,23 @@ private struct TimelineView: View {
                 .zIndex(1000)
             }
         }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        timelineContainerWidth = proxy.size.width
+                    }
+                    .onChange(of: proxy.size.width) { _, newValue in
+                        timelineContainerWidth = newValue
+                    }
+            }
+        }
         .safeAreaPadding(.top, 6)
         .onAppear {
             resetVisibleEntryCount()
+        }
+        .task {
+            await worldEventStore.refreshIfNeeded()
         }
         .onChange(of: selectedCategoryID) { _, _ in
             resetVisibleEntryCount()
@@ -1965,15 +2083,6 @@ private struct TimelineView: View {
         .onChange(of: appMeta.first(where: { $0.id == AppMeta.sharedID })?.initialEntryLimit ?? 20) { _, _ in
             resetVisibleEntryCount()
         }
-#if os(iOS)
-        .overlay(alignment: .topTrailing) {
-            if !isCompactLayout {
-                photoPanelVisibilityButton
-                    .padding(.top, 8)
-                    .padding(.trailing, 8)
-            }
-        }
-#endif
         .navigationTitle("年表")
 #if os(macOS)
         .toolbar {
@@ -2058,6 +2167,23 @@ private struct TimelineView: View {
             .buttonStyle(.borderedProminent)
 
             Button {
+                showingWorldEventFilter = true
+            } label: {
+                Label("世の中の動き", systemImage: worldEventsVisible ? "globe.asia.australia.fill" : "globe.asia.australia")
+                    .labelStyle(.iconOnly)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(worldEventsVisible ? Color.purple : Color.secondary)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+            .help("世の中の動きの表示ジャンル")
+            .accessibilityLabel("世の中の動きの表示設定")
+            .popover(isPresented: $showingWorldEventFilter) {
+                WorldEventFilterPanel()
+                    .frame(minWidth: 320, minHeight: 480)
+            }
+
+            Button {
                 addingEntry = true
             } label: {
                 Image(systemName: "plus")
@@ -2102,12 +2228,13 @@ private struct TimelineView: View {
     }
 
     private var photoPanelHeaderControls: some View {
-        VStack(spacing: 0) {
+        HStack(spacing: 8) {
             photoPanelSizeSelector
-                .padding(.horizontal, 12)
-                .padding(.top, 0)
-                .padding(.bottom, 4)
+            photoPanelVisibilityButton
         }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.bottom, 4)
         .frame(width: 320, alignment: .top)
         .background(inspectorBackgroundColor)
     }
@@ -2167,8 +2294,9 @@ private struct TimelineView: View {
         let content = LazyVStack(alignment: .leading, spacing: 24) {
             ForEach(sortedYears, id: \.self) { year in
                 let items = entriesForYear(year)
-                if !items.isEmpty {
-                    yearSection(year: year, entries: items)
+                let worldItems = worldEventsForYear(year)
+                if !items.isEmpty || !worldItems.isEmpty {
+                    yearSection(year: year, entries: items, worldEvents: worldItems)
                 }
             }
             if canLoadMoreEntries {
@@ -2199,9 +2327,8 @@ private struct TimelineView: View {
 
         return Group {
             if isCompactLayout {
-                ScrollView([.vertical, .horizontal]) {
+                ScrollView {
                     content
-                        .frame(minWidth: 900, alignment: .leading)
                 }
                 .clipped()
             } else {
@@ -2650,7 +2777,7 @@ private struct TimelineView: View {
             metadata.pixelHeight = asset.pixelHeight
 
             let resources = PHAssetResource.assetResources(for: asset)
-            metadata.filename = resources.first?.originalFilename
+            metadata.filename = resources.first?.filename
 
             let data = await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
                 let options = PHImageRequestOptions()
@@ -2750,7 +2877,12 @@ private struct TimelineView: View {
     }
 
     private var sortedYears: [Int] {
-        let years = Set(filteredEntries.map { entryYear($0.startDate) })
+        var years = Set(filteredEntries.map { entryYear($0.startDate) })
+        if worldEventFilter.isVisible {
+            for year in worldEventYearRange where worldEventStore.eventsByYear[year] != nil {
+                years.insert(year)
+            }
+        }
         return years.sorted(by: >)
     }
 
@@ -2758,10 +2890,6 @@ private struct TimelineView: View {
         filteredEntries
             .filter { entryYear($0.startDate) == year }
             .sorted { $0.startDate > $1.startDate }
-    }
-
-    private func isWorldEvent(_ entry: HistoryEntryModel) -> Bool {
-        entry.category?.defaultKey == "worldEvents"
     }
 
     private func entryYear(_ date: Date) -> Int {
@@ -2784,36 +2912,29 @@ private struct TimelineView: View {
     }
 
     @ViewBuilder
-    private func yearSection(year: Int, entries: [HistoryEntryModel]) -> some View {
-        let axisColumnWidth: CGFloat = 90
+    private func yearSection(year: Int, entries: [HistoryEntryModel], worldEvents: [WorldEvent]) -> some View {
+        let axisColumnWidth: CGFloat = isCompactLayout ? 72 : 90
         let axisInset = axisColumnWidth / 2
         let axisColor = Color.blue.opacity(0.6)
-        let leftEntries = entries.filter { isWorldEvent($0) }
-        let rightEntries = entries.filter { !isWorldEvent($0) }
+        // Wide layout: world events (世の中の動き) on the left, personal entries on the right.
+        // Compact layout: everything on the right, world events first.
+        let leftWorldEvents = isCompactLayout ? [] : worldEvents
+        let rightWorldEvents = isCompactLayout ? worldEvents : []
+        let rightEntries = entries
         let ageText = ageLabel(for: Calendar.current.date(from: DateComponents(year: year, month: 1, day: 1)))
         let totalWidth = max(0, timelineAvailableWidth - 32)
         let available = max(0, totalWidth - axisColumnWidth)
-        let leftColumnWidth = available > 0 ? available * 0.4 : 360
-        let rightColumnWidth = available > 0 ? available * 0.6 : 0
+        let leftColumnWidth = isCompactLayout ? 0 : (available > 0 ? available * 0.4 : 360)
+        let rightColumnWidth = isCompactLayout ? available : (available > 0 ? available * 0.6 : 0)
         let rightContentWidth = max(0, rightColumnWidth - 16)
 
         HStack(alignment: .top, spacing: 0) {
-            if leftEntries.isEmpty {
+            if leftWorldEvents.isEmpty {
                 Color.clear.frame(width: leftColumnWidth, height: 0)
             } else {
                 VStack(spacing: 16) {
-                    ForEach(leftEntries) { entry in
-                        timelineRowCard(
-                            entry,
-                            side: .left,
-                            axisColor: axisColor,
-                            axisInset: axisInset,
-                            isExpanded: expandedEntryID == entry.id
-                        ) {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                expandedEntryID = expandedEntryID == entry.id ? nil : entry.id
-                            }
-                        }
+                    ForEach(leftWorldEvents) { event in
+                        worldEventRowCard(event, side: .left, axisColor: axisColor, axisInset: axisInset)
                     }
                 }
                 .frame(width: leftColumnWidth, alignment: .trailing)
@@ -2851,10 +2972,13 @@ private struct TimelineView: View {
             }
             .frame(width: axisColumnWidth, alignment: .top)
 
-            if rightEntries.isEmpty {
+            if rightEntries.isEmpty && rightWorldEvents.isEmpty {
                 Color.clear.frame(width: rightColumnWidth, height: 0)
             } else {
                 VStack(spacing: 16) {
+                    ForEach(rightWorldEvents) { event in
+                        worldEventRowCard(event, side: .right, axisColor: axisColor, axisInset: axisInset)
+                    }
                     ForEach(rightEntries) { entry in
                         timelineRowCard(
                             entry,
@@ -2879,6 +3003,126 @@ private struct TimelineView: View {
     private enum TimelineSide {
         case left
         case right
+    }
+
+    /// Card for a world event (世の中の動き) from the published stock.
+    @ViewBuilder
+    private func worldEventRowCard(
+        _ event: WorldEvent,
+        side: TimelineSide,
+        axisColor: Color,
+        axisInset: CGFloat
+    ) -> some View {
+        let genres = event.genres.map { worldEventStore.genre(for: $0) }
+        let accentColor = genres.first?.color ?? .purple
+        let isExpanded = expandedWorldEventID == event.id
+        let lineAlignment: Alignment = side == .left ? .trailing : .leading
+        let lineOffset: CGFloat = side == .left ? axisInset : -axisInset
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        ForEach(genres) { genre in
+                            Text(genre.name)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(genre.color)
+                                .clipShape(Capsule())
+                        }
+                        Text(event.scope.displayName)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .overlay(Capsule().stroke(Color.secondary.opacity(0.4), lineWidth: 1))
+                    }
+
+                    Text(event.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(isExpanded ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(event.dateText)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer(minLength: 0)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        expandedWorldEventID = isExpanded ? nil : event.id
+                    }
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "閉じる" : "詳しく見る")
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !event.summary.isEmpty {
+                        Text(event.summary)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    let tags = event.tags.all
+                    if !tags.isEmpty {
+                        Text(tags.map { "#\($0)" }.joined(separator: " "))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(event.sourceUrls, id: \.self) { urlString in
+                        if let url = URL(string: urlString) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "link")
+                                    .foregroundStyle(.secondary)
+                                Link(url.host() ?? urlString, destination: url)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16)
+                .fill(accentColor.opacity(0.06))
+                .background(RoundedRectangle(cornerRadius: 16).fill(Color.white))
+                .shadow(color: .black.opacity(0.06), radius: 8, x: 0, y: 4)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(accentColor.opacity(0.35), lineWidth: 1)
+        )
+        .overlay(alignment: lineAlignment) {
+            ZStack(alignment: lineAlignment) {
+                Rectangle()
+                    .fill(axisColor)
+                    .frame(width: axisInset, height: 2)
+                Circle()
+                    .fill(accentColor)
+                    .frame(width: 12, height: 12)
+            }
+            .offset(x: lineOffset)
+        }
     }
 
     @ViewBuilder
@@ -3528,6 +3772,187 @@ private enum TimelinePhotoSize: String, CaseIterable, Identifiable {
     }
 }
 
+/// A run of consecutive entries that share the same year (entries are already sorted by date).
+private struct EntryYearGroup: Identifiable {
+    let id: String
+    /// nil = no header (year separators disabled).
+    let title: String?
+    let entries: [HistoryEntryModel]
+}
+
+/// Splits date-sorted entries into year sections for the list / card views.
+private func entryYearGroups(_ entries: [HistoryEntryModel], enabled: Bool) -> [EntryYearGroup] {
+    guard enabled else {
+        return entries.isEmpty ? [] : [EntryYearGroup(id: "all", title: nil, entries: entries)]
+    }
+    let calendar = Calendar.current
+    var groups: [EntryYearGroup] = []
+    var currentKey: String?
+    var currentTitle = ""
+    var bucket: [HistoryEntryModel] = []
+
+    func flush() {
+        guard let key = currentKey, !bucket.isEmpty else { return }
+        // Suffix with the index so ids stay unique even if a year appears twice.
+        groups.append(EntryYearGroup(id: "\(key)-\(groups.count)", title: currentTitle, entries: bucket))
+    }
+
+    for entry in entries {
+        let key: String
+        let title: String
+        if entry.dateUnknown {
+            key = "unknown"
+            title = "年月日不明"
+        } else {
+            let year = calendar.component(.year, from: entry.startDate)
+            key = String(year)
+            title = "\(year)年"
+        }
+        if key != currentKey {
+            flush()
+            currentKey = key
+            currentTitle = title
+            bucket = []
+        }
+        bucket.append(entry)
+    }
+    flush()
+    return groups
+}
+
+/// Year separator shown above each year's entries.
+/// Lets the user pick which world events (世の中の動き) appear on the timeline.
+private struct WorldEventFilterPanel: View {
+    @Environment(\.dismiss) private var dismiss
+    @AppStorage(WorldEventFilterStorage.visibleKey) private var isVisible = true
+    @AppStorage(WorldEventFilterStorage.scopesKey) private var scopesRaw = WorldEventFilterStorage.defaultScopes
+    @AppStorage(WorldEventFilterStorage.genresKey) private var genresRaw = WorldEventFilterStorage.defaultGenres
+
+    private var store: WorldEventStockStore { .shared }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("世の中の動きを表示", isOn: $isVisible)
+                } footer: {
+                    Text(statusText)
+                }
+
+                Section("地域") {
+                    ForEach(WorldEventScope.allCases) { scope in
+                        Toggle(scope.displayName, isOn: binding(for: scope.rawValue, raw: $scopesRaw))
+                    }
+                }
+                .disabled(!isVisible)
+
+                Section {
+                    ForEach(store.genres) { genre in
+                        Toggle(isOn: binding(for: genre.key, raw: $genresRaw)) {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(genre.color)
+                                    .frame(width: 10, height: 10)
+                                Text(genre.name)
+                                Spacer()
+                                Text("\(count(for: genre.key))件")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("ジャンル")
+                        Spacer()
+                        Button("すべて選択") {
+                            genresRaw = WorldEventFilterStorage.encode(Set(store.genres.map(\.key)))
+                        }
+                        Button("すべて解除") {
+                            genresRaw = ""
+                        }
+                    }
+                    .font(.caption)
+                }
+                .disabled(!isVisible)
+
+                Section {
+                    Button {
+                        Task { await store.refresh() }
+                    } label: {
+                        HStack {
+                            Label("最新の出来事を取得", systemImage: "arrow.clockwise")
+                            if store.isLoading {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                    }
+                    .disabled(store.isLoading)
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle("世の中の動き")
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完了") { dismiss() }
+                }
+            }
+        }
+    }
+
+    private var statusText: String {
+        if let message = store.lastErrorMessage, store.events.isEmpty {
+            return "取得に失敗しました: \(message)"
+        }
+        guard let generatedAt = store.generatedAt else {
+            return "出来事データはまだ取得されていません。"
+        }
+        return "\(store.events.count)件・\(generatedAt.formatted(date: .abbreviated, time: .shortened)) 更新"
+    }
+
+    private func count(for genreKey: String) -> Int {
+        store.events.reduce(0) { $0 + ($1.genres.contains(genreKey) ? 1 : 0) }
+    }
+
+    private func binding(for key: String, raw: Binding<String>) -> Binding<Bool> {
+        Binding(
+            get: { WorldEventFilterStorage.decode(raw.wrappedValue).contains(key) },
+            set: { isOn in
+                var values = WorldEventFilterStorage.decode(raw.wrappedValue)
+                if isOn { values.insert(key) } else { values.remove(key) }
+                raw.wrappedValue = WorldEventFilterStorage.encode(values)
+            }
+        )
+    }
+}
+
+private struct YearDividerHeader: View {
+    var title: String
+
+    var body: some View {
+        // Transparent background: content scrolls underneath; only the year sits on glass
+        // so the current year is always readable while pinned.
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.title3.weight(.bold))
+                .foregroundStyle(.primary)
+                .monospacedDigit()
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .capsule)
+            Rectangle()
+                .fill(Color.secondary.opacity(0.3))
+                .frame(height: 1)
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textCase(nil)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
 private struct HistoryGridView: View {
     var categories: [CategoryModel]
     var entries: [HistoryEntryModel]
@@ -3562,7 +3987,7 @@ private struct HistoryGridView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
                         if isUnknownMode {
-                            Text("MyHistory（年月日不明）")
+                            Text("じぶん年表（年月日不明）")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.secondary)
                         } else {
@@ -3601,8 +4026,11 @@ private struct HistoryGridView: View {
                     }
                     .padding(.horizontal, 16)
 
-                    LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
-                        ForEach(entries, id: \.id) { entry in
+                    // Year headers stay pinned at the top while the cards scroll underneath.
+                    LazyVGrid(columns: columns, alignment: .leading, spacing: 16, pinnedViews: [.sectionHeaders]) {
+                        ForEach(entryYearGroups(entries, enabled: !isUnknownMode)) { group in
+                        Section {
+                        ForEach(group.entries, id: \.id) { entry in
                             let category = entry.category
                             let photoData = entry.photoDataList()
                             let categoryName = category?.name ?? "未分類"
@@ -3658,6 +4086,12 @@ private struct HistoryGridView: View {
                                 }
                             }
                         }
+                        } header: {
+                            if let title = group.title {
+                                YearDividerHeader(title: title)
+                            }
+                        }
+                        }
                     }
                     .padding(.horizontal, 16)
                 }
@@ -3672,27 +4106,28 @@ private struct HistoryGridView: View {
     }
 
     private func gridLayout(for width: CGFloat) -> (cardWidth: CGFloat, columns: [GridItem]) {
+        let safeWidth = width.isFinite ? max(0, width) : 0
 #if os(macOS)
         let spacing: CGFloat = 12
         let padding: CGFloat = 32
         let targetWidth: CGFloat = listMode == .smallCard ? 180 : 280
-        let available = max(0, width - padding)
+        let available = max(0, safeWidth - padding)
         let count = max(1, Int((available + spacing) / (targetWidth + spacing)))
-        let cardWidth = min(targetWidth, (available - (CGFloat(count - 1) * spacing)) / CGFloat(count))
+        let cardWidth = max(1, min(targetWidth, (available - (CGFloat(count - 1) * spacing)) / CGFloat(count)))
         let columns = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: count)
         return (cardWidth, columns)
 #else
         let spacing: CGFloat = 12
         let padding: CGFloat = 32
-        let available = max(0, width - padding)
+        let available = max(0, safeWidth - padding)
         if listMode == .smallCard {
             let count = isCompact ? 2 : 4
-            let cardWidth = (available - (CGFloat(count - 1) * spacing)) / CGFloat(count)
+            let cardWidth = max(1, (available - (CGFloat(count - 1) * spacing)) / CGFloat(count))
             let columns = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: count)
             return (cardWidth, columns)
         } else {
             let count = isCompact ? 2 : 3
-            let cardWidth = (available - (CGFloat(count - 1) * spacing)) / CGFloat(count)
+            let cardWidth = max(1, (available - (CGFloat(count - 1) * spacing)) / CGFloat(count))
             let columns = Array(repeating: GridItem(.fixed(cardWidth), spacing: spacing), count: count)
             return (cardWidth, columns)
         }
@@ -3775,6 +4210,8 @@ private struct EditEntrySheet: View {
     @Environment(\.modelContext) private var modelContext
     @State private var selectedCategoryID: UUID?
     @State private var lastCategoryID: UUID?
+    /// Original values, restored when the user closes without saving.
+    @State private var originalSnapshot: EntryEditSnapshot?
 
     var body: some View {
         let resolvedEntry = fetchEntry(id: entry.id)
@@ -3787,8 +4224,8 @@ private struct EditEntrySheet: View {
                 Text("カテゴリー")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
+                // Wraps onto multiple lines so every category is reachable (also with a mouse).
+                SearchTagFlowLayout(spacing: 8, lineSpacing: 8) {
                         ForEach(categories) { category in
                             let isSelected = (selectedCategoryID ?? currentEntry.category?.id) == category.id
                             Button {
@@ -3806,10 +4243,10 @@ private struct EditEntrySheet: View {
                             }
                             .buttonStyle(.plain)
                         }
-                    }
-                    .padding(.vertical, 2)
                 }
+                .padding(.vertical, 2)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 16)
             .padding(.top, 12)
 
@@ -3826,14 +4263,28 @@ private struct EditEntrySheet: View {
         }
         .navigationTitle("履歴を編集")
         .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("キャンセル") {
+                    if let originalSnapshot, let resolvedEntry {
+                        originalSnapshot.restore(into: resolvedEntry)
+                    }
+                    try? modelContext.save()
+                    onClose()
+                }
+            }
             ToolbarItem(placement: .confirmationAction) {
-                Button("完了") {
+                Button("保存") {
                     try? modelContext.save()
                     onClose()
                 }
             }
         }
+        // Edits are applied live, so require an explicit キャンセル / 保存.
+        .interactiveDismissDisabled()
         .onAppear {
+            if originalSnapshot == nil, let resolvedEntry {
+                originalSnapshot = EntryEditSnapshot(entry: resolvedEntry)
+            }
             let currentID = currentEntry.category?.id ?? categories.first?.id
             selectedCategoryID = currentID
             lastCategoryID = currentID
@@ -3869,15 +4320,74 @@ private struct EditEntrySheet: View {
     }
 }
 
+/// Copy of an entry's editable values, used to undo edits when the editor is closed without saving.
+private struct EntryEditSnapshot {
+    let category: CategoryModel?
+    let categoryNameSnapshot: String
+    let categoryDefaultKeySnapshot: String?
+    let dateUnknown: Bool
+    let isOngoing: Bool
+    let startDate: Date
+    let endDate: Date
+    let url: String
+    let comment: String
+    let tags: String
+    let photos: String
+    let isActive: Bool
+    let customValuesData: Data
+    let customValuesByNameData: Data
+    let photosData: Data
+
+    init(entry: HistoryEntryModel) {
+        category = entry.category
+        categoryNameSnapshot = entry.categoryNameSnapshot
+        categoryDefaultKeySnapshot = entry.categoryDefaultKeySnapshot
+        dateUnknown = entry.dateUnknown
+        isOngoing = entry.isOngoing
+        startDate = entry.startDate
+        endDate = entry.endDate
+        url = entry.url
+        comment = entry.comment
+        tags = entry.tags
+        photos = entry.photos
+        isActive = entry.isActive
+        customValuesData = entry.customValuesData
+        customValuesByNameData = entry.customValuesByNameData
+        photosData = entry.photosData
+    }
+
+    /// Writes back only values that changed, so unchanged records are not re-uploaded to iCloud.
+    func restore(into entry: HistoryEntryModel) {
+        if entry.category?.id != category?.id { entry.category = category }
+        if entry.categoryNameSnapshot != categoryNameSnapshot { entry.categoryNameSnapshot = categoryNameSnapshot }
+        if entry.categoryDefaultKeySnapshot != categoryDefaultKeySnapshot { entry.categoryDefaultKeySnapshot = categoryDefaultKeySnapshot }
+        if entry.dateUnknown != dateUnknown { entry.dateUnknown = dateUnknown }
+        if entry.isOngoing != isOngoing { entry.isOngoing = isOngoing }
+        if entry.startDate != startDate { entry.startDate = startDate }
+        if entry.endDate != endDate { entry.endDate = endDate }
+        if entry.url != url { entry.url = url }
+        if entry.comment != comment { entry.comment = comment }
+        if entry.tags != tags { entry.tags = tags }
+        if entry.photos != photos { entry.photos = photos }
+        if entry.isActive != isActive { entry.isActive = isActive }
+        if entry.customValuesData != customValuesData { entry.customValuesData = customValuesData }
+        if entry.customValuesByNameData != customValuesByNameData { entry.customValuesByNameData = customValuesByNameData }
+        if entry.photosData != photosData { entry.photosData = photosData }
+    }
+}
+
 private struct RestoringOverlayView: View {
+    var message: String = "復元中…"
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.25)
                 .ignoresSafeArea()
             VStack(spacing: 12) {
                 ProgressView()
-                Text("復元中…")
+                Text(message)
                      .font(.headline)
+                     .monospacedDigit()
             }
             .padding(24)
             .background(.ultraThinMaterial)
@@ -5118,9 +5628,6 @@ private struct NewEntryView: View {
                         try? modelContext.save()
                         draftEntry = HistoryEntryModel()
                         dismiss()
-                    },
-                    onCancel: {
-                        dismiss()
                     }
                 )
             } else {
@@ -5130,6 +5637,13 @@ private struct NewEntryView: View {
         }
         .padding()
         .navigationTitle("新規History追加")
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("キャンセル") {
+                    dismiss()
+                }
+            }
+        }
         .onAppear {
             if selectedCategoryID == nil {
                 selectedCategoryID = pickerCategories.first?.id
@@ -5145,31 +5659,23 @@ private struct CategorySettingsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query private var appMeta: [AppMeta]
     @Query private var entries: [HistoryEntryModel]
-    var categories: [CategoryModel]
-    @Binding var currentItem: SidebarItem
-    @Binding var listFilter: CategoryFilter
+    @Query private var categories: [CategoryModel]
+    /// Called when a restore / world-events update replaced data (main window returns to the list).
+    var onDataReplaced: () -> Void = {}
 
+    @State private var selectedTab: SettingsTab = .basic
     @State private var selectedCategoryID: UUID?
     @State private var editingCategory: CategoryModel?
     @State private var showingNewCategory = false
     @State private var pendingDeleteCategoryID: UUID?
     @State private var showingFirstDeleteAlert = false
     @State private var showingSecondDeleteAlert = false
-    @State private var showingRestoreAlert = false
-    @State private var showingRestoreError = false
-    @State private var restoreErrorMessage = ""
-    @State private var restorePreviewMessage = ""
-    @State private var showingBackupPicker = false
-    @State private var availableBackups: [BackupSnapshot] = []
-    @State private var restorePreviewPayload: BackupPayload? = nil
     @State private var showingBackupResult = false
     @State private var backupResultMessage = ""
     @State private var showingFixIDAlert = false
-    @State private var showingCategoryDedupAlert = false
     @State private var isRestoring = false
     @State private var showingRestoreCompleted = false
     @State private var restoreCompletedMessage = "復元が完了しました。"
-    @State private var showingSeedDummyAlert = false
     @State private var showingExportFile = false
     @State private var exportDocument = ExportFileDocument(data: Data())
     @State private var showingImportFile = false
@@ -5179,14 +5685,11 @@ private struct CategorySettingsView: View {
     @State private var importErrorMessage = ""
     @State private var showingWorldExportFile = false
     @State private var worldExportDocument = ExportFileDocument(data: Data())
-    @State private var showingWorldImportFile = false
-    @State private var worldImportPackage: ExportPackage?
-    @State private var showingWorldImportConfirm = false
     @State private var showingWorldImportError = false
     @State private var worldImportErrorMessage = ""
-    @State private var showingWorldDownloadConfirm = false
-    @State private var showingWorldDownloadError = false
-    @State private var worldDownloadErrorMessage = ""
+    @State private var showingLegacyWorldDeleteConfirm = false
+    @State private var showingLegacyWorldDeleteError = false
+    @State private var legacyWorldDeleteErrorMessage = ""
     @State private var didEnsureAppMeta = false
 #if os(iOS)
     @State private var editMode: EditMode = .inactive
@@ -5195,10 +5698,8 @@ private struct CategorySettingsView: View {
     @State private var showingWorldExportShare = false
     @State private var worldExportShareURL: URL? = nil
     @State private var showingImportPicker = false
-    @State private var showingWorldImportPicker = false
 #endif
     private let protectedDefaultNames = Set(DefaultCategoryFactory.defaultCategories().map { $0.name })
-    private let worldEventsRemoteURL = URL(string: "https://github.com/maoyabu/myHistory/releases/latest/download/MyHistory-WorldEvents.json")
 
     private var displayCategories: [CategoryModel] {
         uniqueCategoriesForPicker(categories).sorted {
@@ -5226,85 +5727,98 @@ private struct CategorySettingsView: View {
     }
 
     var body: some View {
-        Group {
-#if os(iOS)
-            settingsDecorators(
-                settingsListBase
-                    .environment(\.editMode, $editMode)
-                    .toolbar {
-                        ToolbarItem(placement: .automatic) {
-                            Button(editMode == .active ? "完了" : "並び替え") {
-                                editMode = (editMode == .active) ? .inactive : .active
-                            }
-                        }
-                    }
-            )
-#else
-            settingsDecorators(settingsListBase)
-#endif
-        }
-        .onAppear { ensureAppMetaExists() }
+        settingsDecorators(tabbedContent)
+            .onAppear { ensureAppMetaExists() }
     }
 
     @ViewBuilder
-    private var settingsListBase: some View {
-        let onSeedDummyAction: () -> Void = { showingSeedDummyAlert = true }
-        let onSelectAction: (CategoryModel) -> Void = { selectCategory($0) }
-        let onMoveUpAction: (CategoryModel) -> Void = { moveCategoryUp($0) }
-        let onMoveDownAction: (CategoryModel) -> Void = { moveCategoryDown($0) }
-        let onMoveAction: (IndexSet, Int) -> Void = { moveCategories(from: $0, to: $1) }
-        let onAddAction: () -> Void = { startAddCategory() }
-        let onBackupAction: () -> Void = { performManualBackup() }
-        let onRestoreAction: () -> Void = { startRestoreFlow() }
-        let onFixIDAction: () -> Void = { showFixIDAlert() }
-        let onDedupAction: () -> Void = { showCategoryDedupAlert() }
-        let onDeleteAction: (CategoryModel) -> Void = { requestDeleteCategory($0) }
-        let onExportAction: () -> Void = { startExportFile() }
-        let onImportAction: () -> Void = { startImportFile() }
-        let onWorldExportAction: () -> Void = { startWorldExportFile() }
-        let onWorldImportAction: () -> Void = { startWorldImportFile() }
-        let onWorldDownloadAction: () -> Void = { showingWorldDownloadConfirm = true }
-        let currentMeta = appMeta.first(where: { $0.id == AppMeta.sharedID })
-
-        CategorySettingsListView(
-            categories: categoriesForList,
-            entryCountByID: entryCountByID,
-            isProtected: isProtectedCategory,
-            onSelect: onSelectAction,
-            onMoveUp: onMoveUpAction,
-            onMoveDown: onMoveDownAction,
-            onMove: onMoveAction,
-            onAdd: onAddAction,
-            onBackup: onBackupAction,
-            onRestore: onRestoreAction,
-            onFixID: onFixIDAction,
-            onDedupCategories: onDedupAction,
-            onSeedDummy: onSeedDummyAction,
-            onRequestDelete: onDeleteAction,
-            onExportFile: onExportAction,
-            onImportFile: onImportAction,
-            onWorldExport: onWorldExportAction,
-            onWorldImport: onWorldImportAction,
-            onWorldDownload: onWorldDownloadAction,
-            initialEntryLimit: currentMeta?.initialEntryLimit ?? 20,
-            onChangeInitialEntryLimit: { newValue in
-                let clamped = max(5, min(newValue, 200))
-                let meta: AppMeta
-                if let existing = appMeta.first(where: { $0.id == AppMeta.sharedID }) {
-                    meta = existing
-                } else {
-                    let created = AppMeta()
-                    modelContext.insert(created)
-                    meta = created
-                }
-                meta.initialEntryLimit = clamped
-                try? modelContext.save()
+    private var tabbedContent: some View {
+#if os(iOS)
+        tabContent(for: selectedTab)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Floating tab bar at the bottom; content scrolls underneath it.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SettingsTabBar(selection: $selectedTab)
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 4)
             }
-        )
+            .navigationBarTitleDisplayMode(.inline)
+        .environment(\.editMode, $editMode)
+        .onChange(of: selectedTab) { _, _ in
+            editMode = .inactive
+        }
+        .toolbar {
+            if selectedTab == .category {
+                ToolbarItem(placement: .automatic) {
+                    Button(editMode == .active ? "完了" : "並び替え") {
+                        editMode = (editMode == .active) ? .inactive : .active
+                    }
+                }
+            }
+        }
+#else
+        TabView(selection: $selectedTab) {
+            ForEach(SettingsTab.allCases) { tab in
+                tabContent(for: tab)
+                    .tabItem { Label(tab.title, systemImage: tab.systemImage) }
+                    .tag(tab)
+            }
+        }
+        .frame(width: 680, height: 620)
+#endif
+    }
+
+    @ViewBuilder
+    private func tabContent(for tab: SettingsTab) -> some View {
+        switch tab {
+        case .basic:
+            BasicSettingsView(
+                meta: appMeta.first(where: { $0.id == AppMeta.sharedID }) ?? appMeta.first,
+                onChangeInitialEntryLimit: { updateInitialEntryLimit($0) }
+            )
+        case .personal:
+            PersonalSettingsView()
+        case .category:
+            CategorySettingsSectionView(
+                categories: categoriesForList,
+                entryCountByID: entryCountByID,
+                isProtected: { isProtectedCategory($0) },
+                onSelect: { selectCategory($0) },
+                onMoveUp: { moveCategoryUp($0) },
+                onMoveDown: { moveCategoryDown($0) },
+                onMove: { moveCategories(from: $0, to: $1) },
+                onAdd: { startAddCategory() },
+                onRequestDelete: { requestDeleteCategory($0) }
+            )
+        case .data:
+            DataManagementSectionView(
+                legacyWorldEntryCount: legacyWorldEventEntries.count,
+                hasLegacyWorldCategory: !legacyWorldEventCategories.isEmpty,
+                onDeleteLegacyWorld: { showingLegacyWorldDeleteConfirm = true },
+                onExportFile: { startExportFile() },
+                onImportFile: { startImportFile() },
+                onFixDuplicates: { showFixIDAlert() },
+                onWorldExport: { startWorldExportFile() }
+            )
+        }
+    }
+
+    private func updateInitialEntryLimit(_ newValue: Int) {
+        let clamped = max(5, min(newValue, 200))
+        let meta: AppMeta
+        if let existing = appMeta.first(where: { $0.id == AppMeta.sharedID }) {
+            meta = existing
+        } else {
+            let created = AppMeta()
+            modelContext.insert(created)
+            meta = created
+        }
+        meta.initialEntryLimit = clamped
+        try? modelContext.save()
     }
 
     private func settingsDecorators<Content: View>(_ content: Content) -> some View {
-        let base = content.navigationTitle("システム設定")
+        let base = content.navigationTitle("設定")
         let withAlerts = settingsAlerts(base)
         let withFiles = settingsFileOperations(withAlerts)
         let withSheets = settingsSheets(withFiles)
@@ -5344,108 +5858,57 @@ private struct CategorySettingsView: View {
             } message: {
                 Text("この操作は取り消せません。")
             }
-            .alert("バックアップから復元しますか？", isPresented: $showingRestoreAlert) {
+            .alert("重複データを削除しますか？", isPresented: $showingFixIDAlert) {
                 Button("キャンセル", role: .cancel) { }
-                Button("復元する", role: .destructive) {
-                    restoreFromBackup()
-                }
-            } message: {
-                Text(restorePreviewMessage)
-            }
-            .confirmationDialog("復元するバックアップを選択してください", isPresented: $showingBackupPicker) {
-                ForEach(availableBackups, id: \.id) { snapshot in
-                    Button(backupPickerLabel(for: snapshot)) {
-                        prepareRestorePreview(snapshot: snapshot)
-                    }
-                }
-                Button("キャンセル", role: .cancel) { }
-            } message: {
-                Text("端末別バックアップから復元先を選択してください。")
-            }
-            .alert("ID重複を修正しますか？", isPresented: $showingFixIDAlert) {
-                Button("キャンセル", role: .cancel) { }
-                Button("修正する", role: .destructive) {
+                Button("削除する", role: .destructive) {
                     let result = fixDuplicateEntryIDs()
                     backupResultMessage = result
                     showingBackupResult = true
                 }
             } message: {
-                Text("履歴データのID重複を検出し、重複分に新しいIDを割り当てます。")
-            }
-            .alert("重複カテゴリを統合しますか？", isPresented: $showingCategoryDedupAlert) {
-                Button("キャンセル", role: .cancel) { }
-                Button("統合する", role: .destructive) {
-                    let result = forceDeduplicateCategories()
-                    backupResultMessage = result
-                    showingBackupResult = true
-                }
-            } message: {
-                Text("同名のカテゴリを統合し、履歴は削除せず統合先に移動します。")
-            }
-            .alert("復元に失敗しました", isPresented: $showingRestoreError) {
-                Button("OK", role: .cancel) { }
-            } message: {
-                Text(restoreErrorMessage)
+                Text("iCloud同期や復元で2重・3重になった履歴・カテゴリ・項目を1件にまとめます。1台の端末だけで実行し、他の端末に同期されるのを待ってください。")
             }
             .alert("復元が完了しました", isPresented: $showingRestoreCompleted) {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text(restoreCompletedMessage)
             }
-            .alert("バックアップ結果", isPresented: $showingBackupResult) {
+            .alert("結果", isPresented: $showingBackupResult) {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text(backupResultMessage)
             }
-            .alert("ファイルから取り込みますか？", isPresented: $showingImportConfirm) {
+            .alert("バックアップから復元しますか？", isPresented: $showingImportConfirm) {
                 Button("キャンセル", role: .cancel) { }
-                Button("取り込む", role: .destructive) {
+                Button("復元する", role: .destructive) {
                     performImportRestore()
                 }
             } message: {
                 Text(importConfirmMessage())
             }
-            .alert("取り込みに失敗しました", isPresented: $showingImportError) {
+            .alert("処理に失敗しました", isPresented: $showingImportError) {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text(importErrorMessage)
             }
-            .alert("世の中の出来事を取り込みますか？", isPresented: $showingWorldImportConfirm) {
-                Button("キャンセル", role: .cancel) { }
-                Button("取り込む", role: .destructive) {
-                    performWorldImportRestore()
-                }
-            } message: {
-                Text(worldImportConfirmMessage())
-            }
-            .alert("世の中の出来事の取り込みに失敗しました", isPresented: $showingWorldImportError) {
+            .alert("世の中の出来事の書き出しに失敗しました", isPresented: $showingWorldImportError) {
                 Button("OK", role: .cancel) { }
             } message: {
                 Text(worldImportErrorMessage)
             }
-            .alert("世の中の出来事を最新版に更新しますか？", isPresented: $showingWorldDownloadConfirm) {
+            .alert("旧「世の中の出来事」を削除しますか？", isPresented: $showingLegacyWorldDeleteConfirm) {
                 Button("キャンセル", role: .cancel) { }
-                Button("更新する", role: .destructive) {
-                    downloadLatestWorldEvents()
+                Button("削除", role: .destructive) {
+                    deleteLegacyWorldEvents()
                 }
             } message: {
-                Text("GitHubから最新の世の中の出来事をダウンロードして置き換えます。")
+                Text("旧「世の中の出来事」カテゴリと、その履歴\(legacyWorldEventEntries.count)件を削除します。iCloudで同期している他の端末からも削除されます。世の中の動きは年表に自動で表示されます。")
             }
-            .alert("世の中の出来事の更新に失敗しました", isPresented: $showingWorldDownloadError) {
+            .alert("削除に失敗しました", isPresented: $showingLegacyWorldDeleteError) {
                 Button("OK", role: .cancel) { }
             } message: {
-                Text(worldDownloadErrorMessage)
+                Text(legacyWorldDeleteErrorMessage)
             }
-#if DEBUG
-            .alert("スクショ用ダミーデータを投入しますか？", isPresented: $showingSeedDummyAlert) {
-                Button("キャンセル", role: .cancel) { }
-                Button("投入する", role: .destructive) {
-                    seedDummyData()
-                }
-            } message: {
-                Text("既存の履歴データとカスタムカテゴリーは削除され、スクリーンショット用のデータに置き換わります。")
-            }
-#endif
     }
 
     private func settingsFileOperations<Content: View>(_ content: Content) -> some View {
@@ -5467,12 +5930,6 @@ private struct CategorySettingsView: View {
                 allowedContentTypes: [.json]
             ) { result in
                 handleImportResult(result)
-            }
-            .fileImporter(
-                isPresented: $showingWorldImportFile,
-                allowedContentTypes: [.json]
-            ) { result in
-                handleWorldImportResult(result)
             }
     }
 
@@ -5524,20 +5981,12 @@ private struct CategorySettingsView: View {
                     handleImportResult(result)
                 }
             }
-            .sheet(isPresented: $showingWorldImportPicker) {
-                DocumentPickerView(allowedTypes: [.json, .data]) { result in
-                    handleWorldImportResult(result)
-                }
-            }
 #endif
     }
 
     private func settingsOverlay<Content: View>(_ content: Content) -> some View {
         content
             .onAppear {
-                if selectedCategoryID == nil {
-                    selectedCategoryID = nil
-                }
                 normalizeCategoryOrderIfNeeded()
             }
             .overlay {
@@ -5589,7 +6038,7 @@ private struct CategorySettingsView: View {
                 importPackage = package
                 showingImportConfirm = true
             } catch {
-                importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                importErrorMessage = "復元に失敗しました: \(error.localizedDescription)"
                 showingImportError = true
             }
         }
@@ -5607,11 +6056,11 @@ private struct CategorySettingsView: View {
                 importPackage = package
                 showingImportConfirm = true
             } catch {
-                importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                importErrorMessage = "復元に失敗しました: \(error.localizedDescription)"
                 showingImportError = true
             }
         case .failure(let error):
-            importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+            importErrorMessage = "復元に失敗しました: \(error.localizedDescription)"
             showingImportError = true
         }
     }
@@ -5645,49 +6094,9 @@ private struct CategorySettingsView: View {
 #endif
     }
 
-    private func startWorldImportFile() {
-#if os(macOS)
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.json]
-        panel.allowsMultipleSelection = false
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-            do {
-                let data = try Data(contentsOf: url)
-                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
-                worldImportPackage = package
-                showingWorldImportConfirm = true
-            } catch {
-                worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
-                showingWorldImportError = true
-            }
-        }
-#else
-        showingWorldImportPicker = true
-#endif
-    }
-
-    private func handleWorldImportResult(_ result: Result<URL, Error>) {
-        switch result {
-        case .success(let url):
-            do {
-                let data = try Data(contentsOf: url)
-                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
-                worldImportPackage = package
-                showingWorldImportConfirm = true
-            } catch {
-                worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
-                showingWorldImportError = true
-            }
-        case .failure(let error):
-            worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
-            showingWorldImportError = true
-        }
-    }
-
     private func importConfirmMessage() -> String {
         guard let package = importPackage else {
-            return "このMacのデータを上書きして取り込みます。よろしいですか？"
+            return "この端末のデータをバックアップの内容で上書きして復元します。よろしいですか？"
         }
         let formatter = DateFormatter()
         formatter.dateStyle = .medium
@@ -5699,27 +6108,7 @@ private struct CategorySettingsView: View {
         カテゴリ数: \(uniqueCategoryCount)
         履歴数: \(package.payload.entries.count)
 
-        このMacのデータを上書きして取り込みます。よろしいですか？
-        """
-    }
-
-    private func worldImportConfirmMessage() -> String {
-        guard let package = worldImportPackage else {
-            return "世の中の出来事を上書きして取り込みます。よろしいですか？"
-        }
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        let dateText = formatter.string(from: package.createdAt)
-        let worldPayload = worldEventsPayload(from: package.payload)
-        let categoryCount = uniqueBackupCategoryCount(for: worldPayload)
-        let entryCount = worldPayload.entries.count
-        return """
-        書き出し日時: \(dateText)
-        世の中の出来事 カテゴリ数: \(categoryCount)
-        世の中の出来事 履歴数: \(entryCount)
-
-        既存の世の中の出来事は削除され、新しいデータに置き換わります。よろしいですか？
+        この端末のデータをバックアップの内容で上書きして復元します。よろしいですか？
         """
     }
 
@@ -5755,8 +6144,7 @@ private struct CategorySettingsView: View {
 
     private func performImportRestore() {
         guard let package = importPackage else { return }
-        currentItem = .list
-        listFilter = .all
+        onDataReplaced()
         isRestoring = true
 
         Task { @MainActor in
@@ -5765,75 +6153,52 @@ private struct CategorySettingsView: View {
             do {
                 try restoreFromPayload(package.payload, meta: package.appMeta)
                 isRestoring = false
-                restoreCompletedMessage = "ファイル取り込みが完了しました。"
+                restoreCompletedMessage = "バックアップからの復元が完了しました。"
                 showingRestoreCompleted = true
             } catch {
                 isRestoring = false
-                importErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
+                importErrorMessage = "復元に失敗しました: \(error.localizedDescription)"
                 showingImportError = true
             }
         }
     }
 
-    private func performWorldImportRestore() {
-        guard let package = worldImportPackage else { return }
-        currentItem = .list
-        listFilter = .all
-        isRestoring = true
+    // MARK: Retired "世の中の出来事" category
 
-        Task { @MainActor in
-            await Task.yield()
-            try? await Task.sleep(for: .milliseconds(200))
-            do {
-                try restoreWorldEventsFromPayload(package.payload)
-                isRestoring = false
-                restoreCompletedMessage = "世の中の出来事の取り込みが完了しました。"
-                showingRestoreCompleted = true
-            } catch {
-                isRestoring = false
-                worldImportErrorMessage = "取り込みに失敗しました: \(error.localizedDescription)"
-                showingWorldImportError = true
+    private var legacyWorldEventCategories: [CategoryModel] {
+        categories.filter { $0.defaultKey == SyncIntegrity.worldEventsKey }
+    }
+
+    private var legacyWorldEventEntries: [HistoryEntryModel] {
+        entries.filter { entry in
+            if let category = entry.category {
+                return category.defaultKey == SyncIntegrity.worldEventsKey
             }
+            return entry.categoryDefaultKeySnapshot == SyncIntegrity.worldEventsKey
         }
     }
 
-    private func downloadLatestWorldEvents() {
-        guard let url = worldEventsRemoteURL else {
-            worldDownloadErrorMessage = "ダウンロードURLが不正です。"
-            showingWorldDownloadError = true
-            return
+    /// Deletes the retired world-events category and its entries. Run only on explicit
+    /// user action: the deletion syncs to every device through iCloud.
+    private func deleteLegacyWorldEvents() {
+        onDataReplaced()
+        let entriesToDelete = legacyWorldEventEntries
+        let categoriesToDelete = legacyWorldEventCategories
+        for entry in entriesToDelete {
+            modelContext.delete(entry)
         }
-        currentItem = .list
-        listFilter = .all
-        isRestoring = true
-
-        Task { @MainActor in
-            do {
-                let (data, response) = try await URLSession.shared.data(from: url)
-                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    throw URLError(.badServerResponse)
-                }
-                let package = try JSONDecoder().decode(ExportPackage.self, from: data)
-                try restoreWorldEventsFromPayload(package.payload)
-                isRestoring = false
-                restoreCompletedMessage = "世の中の出来事の更新が完了しました。"
-                showingRestoreCompleted = true
-            } catch {
-                isRestoring = false
-                worldDownloadErrorMessage = "更新に失敗しました: \(error.localizedDescription)"
-                showingWorldDownloadError = true
-            }
+        for category in categoriesToDelete {
+            modelContext.delete(category)
         }
-    }
-
-    @ViewBuilder
-    private var categorySettingsSection: some View {
-        EmptyView()
-    }
-
-    @ViewBuilder
-    private var dataManagementSection: some View {
-        EmptyView()
+        do {
+            try modelContext.save()
+            AuditLogStore.append("LegacyWorldEventsDeleted entries=\(entriesToDelete.count) categories=\(categoriesToDelete.count)")
+            restoreCompletedMessage = "旧「世の中の出来事」を削除しました（\(entriesToDelete.count)件）。"
+            showingRestoreCompleted = true
+        } catch {
+            legacyWorldDeleteErrorMessage = error.localizedDescription
+            showingLegacyWorldDeleteError = true
+        }
     }
 
     private func moveCategories(from source: IndexSet, to destination: Int) {
@@ -5883,10 +6248,6 @@ private struct CategorySettingsView: View {
         showingFixIDAlert = true
     }
 
-    private func showCategoryDedupAlert() {
-        showingCategoryDedupAlert = true
-    }
-
     private func normalizeCategoryOrderIfNeeded() {
         let ordered = displayCategories
         var needsUpdate = false
@@ -5899,47 +6260,6 @@ private struct CategorySettingsView: View {
         if needsUpdate {
             try? modelContext.save()
         }
-    }
-
-    private func forceDeduplicateCategories() -> String {
-        editingCategory = nil
-        selectedCategoryID = nil
-        _ = categories.count
-        let removed = dedupeCategoriesNow(categories: categories, modelContext: modelContext)
-        _ = categories.count
-        if removed == 0 {
-            return "重複カテゴリは見つかりませんでした。"
-        }
-        return "重複カテゴリを \(removed) 件統合しました。"
-    }
-
-    private func performManualBackup() {
-        do {
-            try BackupStore.backup(categories: categories, entries: entries, in: modelContext)
-            let dateText: String
-            if let date = BackupStore.latestBackupDate(in: modelContext) {
-                let formatter = DateFormatter()
-                formatter.dateStyle = .medium
-                formatter.timeStyle = .short
-                dateText = formatter.string(from: date)
-            } else {
-                dateText = "不明"
-            }
-            let counts = countsByCategoryName(from: entries)
-            let countsText = formatCountsList(counts)
-            let snapshotCount = BackupStore.snapshotCount(in: modelContext)
-            backupResultMessage = """
-            バックアップを作成しました。
-            日時: \(dateText)
-            保存数: \(snapshotCount)（端末別最新）
-
-            カテゴリ別件数:
-            \(countsText)
-            """
-        } catch {
-            backupResultMessage = "バックアップ作成に失敗しました: \(error.localizedDescription)"
-        }
-        showingBackupResult = true
     }
 
     private func makeExportPackageData() throws -> Data {
@@ -6076,24 +6396,6 @@ private struct CategorySettingsView: View {
         )
     }
 
-    private func worldEventsPayload(from payload: BackupPayload) -> BackupPayload {
-        let worldCategories = payload.categories.filter { $0.defaultKey == "worldEvents" }
-        let worldIDs = Set(worldCategories.map { $0.id })
-        let worldEntries = payload.entries.filter { entry in
-            if let id = entry.categoryID, worldIDs.contains(id) {
-                return true
-            }
-            return entry.categoryDefaultKeySnapshot == "worldEvents"
-        }
-        return BackupPayload(
-            createdAt: payload.createdAt,
-            deviceName: payload.deviceName,
-            devicePlatform: payload.devicePlatform,
-            categories: worldCategories,
-            entries: worldEntries
-        )
-    }
-
     private func makeBackupAppMeta() -> BackupAppMeta {
         if let meta = appMeta.first {
             return BackupAppMeta(
@@ -6179,516 +6481,14 @@ private struct CategorySettingsView: View {
         return url
     }
 
-    private func formatCountsList(_ counts: [String: Int]) -> String {
-        let keys = counts.keys.sorted()
-        if keys.isEmpty { return "(データなし)" }
-        return keys.map { key in
-            "\(key)：\(counts[key] ?? 0)"
-        }.joined(separator: "\n")
-    }
-
-#if DEBUG
-    private func seedDummyData() {
-        entries.forEach { modelContext.delete($0) }
-        categories.filter { !$0.isDefault }.forEach { modelContext.delete($0) }
-
-        let templates = DefaultCategoryFactory.defaultCategories()
-        var defaultsByKey: [String: CategoryModel] = [:]
-        for template in templates {
-            if let key = template.defaultKey,
-               let existing = categories.first(where: { $0.defaultKey == key }) {
-                defaultsByKey[key] = existing
-            } else {
-                modelContext.insert(template)
-                if let key = template.defaultKey {
-                    defaultsByKey[key] = template
-                }
-            }
-        }
-
-        let hobbyFields: [FieldDefinitionModel] = [
-            FieldDefinitionModel(name: "タイトル", type: .text, orderIndex: 0),
-            FieldDefinitionModel(name: "メモ", type: .textArea, orderIndex: 1)
-        ]
-        let hobby = DefaultCategoryFactory.makeCustomCategory(
-            name: "趣味",
-            color: .purple,
-            customFields: hobbyFields,
-            orderIndex: (templates.map { $0.orderIndex }.max() ?? 0) + 1
-        )
-        modelContext.insert(hobby)
-
-        let calendar = Calendar.current
-        func makeDate(_ year: Int, _ month: Int, _ day: Int) -> Date {
-            calendar.date(from: DateComponents(year: year, month: month, day: day)) ?? Date()
-        }
-
-        let photoA = makeDummyImageData(colorIndex: 0, size: CGSize(width: 900, height: 600))
-        let photoB = makeDummyImageData(colorIndex: 1, size: CGSize(width: 900, height: 600))
-        let photoC = makeDummyImageData(colorIndex: 2, size: CGSize(width: 900, height: 600))
-        let photoD = makeDummyImageData(colorIndex: 3, size: CGSize(width: 900, height: 600))
-        let photoE = makeDummyImageData(colorIndex: 4, size: CGSize(width: 900, height: 600))
-
-        func addEntry(
-            category: CategoryModel,
-            title: String,
-            subtitle: String?,
-            start: Date,
-            end: Date,
-            ongoing: Bool = false,
-            comment: String,
-            photos: [Data]
-        ) {
-            let entry = HistoryEntryModel(category: category)
-            entry.category = category
-            entry.dateUnknown = false
-            entry.isOngoing = ongoing
-            entry.startDate = start
-            entry.endDate = end
-            entry.comment = comment
-            entry.tags = "サンプル"
-            entry.url = "https://example.com"
-            entry.setPhotos(photos)
-            entry.photos = "\(photos.count)"
-
-            let custom = category.orderedFields().filter { !$0.isStandard }
-            if let first = custom.first {
-                entry.setValue(.text(title), for: first, category: category)
-            }
-            if let second = custom.dropFirst().first, let subtitle {
-                entry.setValue(.text(subtitle), for: second, category: category)
-            }
-            entry.updateCategorySnapshot(category: category)
-            modelContext.insert(entry)
-        }
-
-        if let employment = defaultsByKey["employment"] {
-            addEntry(
-                category: employment,
-                title: "株式会社サンプル", 
-                subtitle: "企画部",
-                start: makeDate(2018, 4, 1),
-                end: makeDate(2021, 3, 31),
-                comment: "プロジェクト推進のサンプルテキスト。",
-                photos: [photoA, photoB].compactMap { $0 }
-            )
-            addEntry(
-                category: employment,
-                title: "デザイン工房", 
-                subtitle: "制作チーム",
-                start: makeDate(2021, 4, 1),
-                end: makeDate(2024, 3, 31),
-                ongoing: true,
-                comment: "現在も継続中。",
-                photos: [photoC].compactMap { $0 }
-            )
-        }
-
-        if let education = defaultsByKey["education"] {
-            addEntry(
-                category: education,
-                title: "大学", 
-                subtitle: "サンプル大学",
-                start: makeDate(2010, 4, 1),
-                end: makeDate(2014, 3, 31),
-                comment: "学びの内容を記録。",
-                photos: [photoD].compactMap { $0 }
-            )
-            addEntry(
-                category: education,
-                title: "高校", 
-                subtitle: "サンプル高校",
-                start: makeDate(2007, 4, 1),
-                end: makeDate(2010, 3, 31),
-                comment: "部活動の思い出。",
-                photos: [photoE].compactMap { $0 }
-            )
-        }
-
-        if let residence = defaultsByKey["residence"] {
-            addEntry(
-                category: residence,
-                title: "東京の住まい", 
-                subtitle: "東京都",
-                start: makeDate(2015, 6, 1),
-                end: makeDate(2018, 3, 31),
-                comment: "住まいの記録。",
-                photos: [photoB].compactMap { $0 }
-            )
-            addEntry(
-                category: residence,
-                title: "横浜の住まい", 
-                subtitle: "神奈川県",
-                start: makeDate(2018, 4, 1),
-                end: makeDate(2021, 5, 31),
-                comment: "海の近く。",
-                photos: [photoC].compactMap { $0 }
-            )
-        }
-
-        addEntry(
-            category: hobby,
-            title: "カフェ巡り", 
-            subtitle: "週末の楽しみ",
-            start: makeDate(2020, 1, 1),
-            end: makeDate(2022, 12, 31),
-            comment: "お気に入りのお店を記録。",
-            photos: [photoA, photoD].compactMap { $0 }
-        )
-
-        try? modelContext.save()
-    }
-
-    private func makeDummyImageData(colorIndex: Int, size: CGSize) -> Data? {
-        let safeIndex = max(0, min(colorIndex, 4))
-#if os(iOS)
-        let palette: [UIColor] = [
-            .systemBlue,
-            .systemGreen,
-            .systemOrange,
-            .systemPurple,
-            .systemTeal
-        ]
-        let color = palette[safeIndex]
-        let renderer = UIGraphicsImageRenderer(size: size)
-        let image = renderer.image { ctx in
-            color.setFill()
-            ctx.fill(CGRect(origin: .zero, size: size))
-        }
-        return image.jpegData(compressionQuality: 0.85)
-#else
-        let palette: [NSColor] = [
-            .systemBlue,
-            .systemGreen,
-            .systemOrange,
-            .systemPurple,
-            .systemTeal
-        ]
-        let color = palette[safeIndex]
-        let image = NSImage(size: size)
-        image.lockFocus()
-        color.setFill()
-        NSBezierPath(rect: CGRect(origin: .zero, size: size)).fill()
-        image.unlockFocus()
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
-#endif
-    }
-#endif
-
-    private func prepareRestorePreview() {
-        do {
-            let payload = try BackupStore.latestBackupPayload(in: modelContext)
-            let localCounts = countsByCategoryName(from: entries)
-            let backupCounts = countsByCategoryName(from: payload)
-
-            let deviceLabel = currentDeviceLabel()
-            let orderedNames = orderedCategoryNamesForRestore(
-                localCategories: categories,
-                backupPayload: payload,
-                backupCounts: backupCounts,
-                localCounts: localCounts
-            )
-            let comparison = formatCountsComparison(
-                backupCounts,
-                localCounts,
-                deviceLabel: deviceLabel,
-                orderedNames: orderedNames
-            )
-            let formatter = DateFormatter()
-            formatter.dateStyle = .medium
-            formatter.timeStyle = .short
-            let dateText = formatter.string(from: payload.createdAt)
-            let deviceText = [payload.devicePlatform, payload.deviceName]
-                .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: " / ")
-
-            var message = "バックアップ日時: \(dateText)\n"
-            if !deviceText.isEmpty {
-                message += "作成端末: \(deviceText)\n"
-            }
-            message += "\nカテゴリ  バックアップ → 端末(\(deviceLabel))\n"
-            message += comparison
-            message += "\n\n端末内データは全て削除され、選択したバックアップで再構築されます。\n本当に復元しますか？"
-
-            restorePreviewMessage = message
-            showingRestoreAlert = true
-        } catch {
-            restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
-            showingRestoreError = true
-        }
-    }
-
-    private func startRestoreFlow() {
-        do {
-            availableBackups = try BackupStore.listSnapshots(in: modelContext)
-            if availableBackups.isEmpty {
-                restoreErrorMessage = "バックアップが見つかりません。"
-                showingRestoreError = true
-                return
-            }
-            showingBackupPicker = true
-        } catch {
-            restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
-            showingRestoreError = true
-        }
-    }
-
-    private func prepareRestorePreview(snapshot: BackupSnapshot) {
-        do {
-            let payload = try BackupStore.loadPayload(for: snapshot)
-            restorePreviewPayload = payload
-            let localCounts = countsByCategoryName(from: entries)
-            let backupCounts = countsByCategoryName(from: payload)
-
-            let deviceLabel = currentDeviceLabel()
-            let orderedNames = orderedCategoryNamesForRestore(
-                localCategories: categories,
-                backupPayload: payload,
-                backupCounts: backupCounts,
-                localCounts: localCounts
-            )
-            let comparison = formatCountsComparison(
-                backupCounts,
-                localCounts,
-                deviceLabel: deviceLabel,
-                orderedNames: orderedNames
-            )
-            let formatter = DateFormatter()
-            formatter.dateStyle = .medium
-            formatter.timeStyle = .short
-            let dateText = formatter.string(from: payload.createdAt)
-            let deviceText = backupDeviceText(from: payload, snapshot: snapshot)
-
-            var message = "バックアップ日時: \(dateText)\n"
-            if !deviceText.isEmpty {
-                message += "作成端末: \(deviceText)\n"
-            }
-            message += "\nカテゴリ  バックアップ → 端末(\(deviceLabel))\n"
-            message += comparison
-            message += "\n\n端末内データは全て削除され、選択したバックアップで再構築されます。\n本当に復元しますか？"
-
-            restorePreviewMessage = message
-            showingRestoreAlert = true
-        } catch {
-            restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
-            showingRestoreError = true
-        }
-    }
-
-    private func backupPickerLabel(for snapshot: BackupSnapshot) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
-        let dateText = formatter.string(from: snapshot.createdAt)
-        let deviceText = [snapshot.devicePlatform, snapshot.deviceName]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " / ")
-        if deviceText.isEmpty {
-            return dateText
-        }
-        return "\(dateText)  \(deviceText)"
-    }
-
-    private func backupDeviceText(from payload: BackupPayload, snapshot: BackupSnapshot) -> String {
-        let payloadText = [payload.devicePlatform, payload.deviceName]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " / ")
-        if !payloadText.isEmpty {
-            return payloadText
-        }
-        let snapshotText = [snapshot.devicePlatform, snapshot.deviceName]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " / ")
-        return snapshotText
-    }
-
-    private func countsByCategoryName(from entries: [HistoryEntryModel]) -> [String: Int] {
-        var result: [String: Int] = [:]
-        for entry in entries {
-            let name = entry.category?.name ?? "未分類"
-            result[name, default: 0] += 1
-        }
-        return result
-    }
-
-    private func countsByCategoryName(from payload: BackupPayload) -> [String: Int] {
-        var nameByID: [UUID: String] = [:]
-        for category in payload.categories {
-            nameByID[category.id] = category.name
-        }
-        var result: [String: Int] = [:]
-        for entry in payload.entries {
-            let name = entry.categoryID.flatMap { nameByID[$0] } ?? "未分類"
-            result[name, default: 0] += 1
-        }
-        return result
-    }
-
-    private func formatCountsComparison(
-        _ backup: [String: Int],
-        _ local: [String: Int],
-        deviceLabel: String,
-        orderedNames: [String]
-    ) -> String {
-        let keys = orderedNames
-        if keys.isEmpty { return "(データなし)" }
-        let maxName = keys.map { $0.count }.max() ?? 0
-        let maxBackup = keys.map { String(backup[$0] ?? 0).count }.max() ?? 1
-        let maxLocal = keys.map { String(local[$0] ?? 0).count }.max() ?? 1
-
-        return keys.map { name in
-            let namePadded = name.padding(toLength: maxName, withPad: " ", startingAt: 0)
-            let backupStr = String(backup[name] ?? 0).padding(toLength: maxBackup, withPad: " ", startingAt: 0)
-            let localStr = String(local[name] ?? 0).padding(toLength: maxLocal, withPad: " ", startingAt: 0)
-            return "\(namePadded)  \(backupStr) → \(localStr)"
-        }.joined(separator: "\n")
-    }
-
-    private func orderedCategoryNamesForRestore(
-        localCategories: [CategoryModel],
-        backupPayload: BackupPayload,
-        backupCounts: [String: Int],
-        localCounts: [String: Int]
-    ) -> [String] {
-        var ordered = localCategories
-            .sorted {
-                if $0.orderIndex == $1.orderIndex {
-                    return $0.name < $1.name
-                }
-                return $0.orderIndex < $1.orderIndex
-            }
-            .map { $0.name }
-
-        let backupNames = backupPayload.categories.map { $0.name }
-        let extras = Set(backupCounts.keys)
-            .union(localCounts.keys)
-            .subtracting(ordered)
-            .union(backupNames.filter { !ordered.contains($0) })
-        if !extras.isEmpty {
-            ordered.append(contentsOf: extras.sorted())
-        }
-        return ordered
-    }
-
-    private func currentDeviceLabel() -> String {
-#if os(iOS)
-        return UIDevice.current.model
-#elseif os(macOS)
-        return "Mac"
-#else
-        return "端末"
-#endif
-    }
-
-    private func restoreFromBackup() {
-        currentItem = .list
-        listFilter = .all
-        isRestoring = true
-
-        Task { @MainActor in
-            await Task.yield()
-            try? await Task.sleep(for: .milliseconds(200))
-            do {
-                let payload: BackupPayload
-                if let prepared = restorePreviewPayload {
-                    payload = prepared
-                } else {
-                    payload = try BackupStore.loadMostRecent(in: modelContext)
-                }
-                try restoreFromPayload(payload, meta: nil)
-                restorePreviewPayload = nil
-                isRestoring = false
-                restoreCompletedMessage = "復元が完了しました。"
-                showingRestoreCompleted = true
-            } catch {
-                isRestoring = false
-                restoreErrorMessage = "バックアップの読み込みに失敗しました: \(error.localizedDescription)"
-                showingRestoreError = true
-            }
-        }
-    }
-
     private func restoreFromPayload(_ payload: BackupPayload, meta: BackupAppMeta?) throws {
         if payload.categories.isEmpty {
             throw BackupStore.BackupError.backupNotFound
         }
 
-        for entry in entries {
-            modelContext.delete(entry)
-        }
-        for category in categories {
-            modelContext.delete(category)
-        }
-        try modelContext.save()
-
-        var categoryMap: [UUID: CategoryModel] = [:]
-        for backupCategory in payload.categories {
-            let category = CategoryModel(
-                name: backupCategory.name,
-                colorHex: backupCategory.colorHex,
-                isDefault: backupCategory.isDefault,
-                defaultKey: backupCategory.defaultKey,
-                orderIndex: backupCategory.orderIndex,
-                fields: [],
-                displayFieldIDsData: backupCategory.displayFieldIDsData
-            )
-            category.id = backupCategory.id
-            modelContext.insert(category)
-            categoryMap[category.id] = category
-
-            let restoredFields: [FieldDefinitionModel] = backupCategory.fields.map { backupField in
-                let field = FieldDefinitionModel(
-                    name: backupField.name,
-                    type: FieldType(rawValue: backupField.typeRaw) ?? .text,
-                    customTypeName: backupField.customTypeName,
-                    standardKey: backupField.standardKeyRaw.flatMap { StandardFieldKey(rawValue: $0) },
-                    isStandard: backupField.isStandard,
-                    isRequired: backupField.isRequired,
-                    orderIndex: backupField.orderIndex
-                )
-                field.id = backupField.id
-                field.category = category
-                return field
-            }
-            category.fields = restoredFields
-        }
-
-        for backupEntry in payload.entries {
-            let entry = HistoryEntryModel()
-            entry.id = backupEntry.id
-            modelContext.insert(entry)
-
-            entry.dateUnknown = backupEntry.dateUnknown
-            entry.isOngoing = backupEntry.isOngoing
-            entry.startDate = backupEntry.startDate
-            entry.endDate = backupEntry.endDate
-            entry.url = backupEntry.url
-            entry.comment = backupEntry.comment
-            entry.tags = backupEntry.tags
-            entry.photos = backupEntry.photos
-            entry.isActive = backupEntry.isActive
-            entry.customValuesData = backupEntry.customValuesData
-            entry.customValuesByNameData = backupEntry.customValuesByNameData
-            entry.photosData = backupEntry.photosData
-            entry.categoryNameSnapshot = backupEntry.categoryNameSnapshot
-            entry.categoryDefaultKeySnapshot = backupEntry.categoryDefaultKeySnapshot
-
-            if let categoryID = backupEntry.categoryID, let category = categoryMap[categoryID] {
-                entry.category = category
-            } else if let key = backupEntry.categoryDefaultKeySnapshot,
-                      let category = categoryMap.values.first(where: { $0.defaultKey == key }) {
-                entry.category = category
-            } else if !backupEntry.categoryNameSnapshot.isEmpty,
-                      let category = categoryMap.values.first(where: { $0.name == backupEntry.categoryNameSnapshot }) {
-                entry.category = category
-            }
-        }
+        // Upsert by id instead of delete + re-insert so restores never create new CloudKit
+        // records for items that already exist (prevents duplicates across devices).
+        try SyncIntegrity.restore(payload, scope: .all, in: modelContext)
 
         if let meta {
             let target = appMeta.first ?? AppMeta(didSeedDefaults: meta.didSeedDefaults)
@@ -6726,111 +6526,19 @@ private struct CategorySettingsView: View {
         try modelContext.save()
     }
 
-    private func restoreWorldEventsFromPayload(_ payload: BackupPayload) throws {
-        let worldPayload = worldEventsPayload(from: payload)
-        if worldPayload.categories.isEmpty && worldPayload.entries.isEmpty {
-            throw BackupStore.BackupError.backupNotFound
-        }
-
-        let worldCategories = categories.filter { $0.defaultKey == "worldEvents" }
-        let worldCategoryIDs = Set(worldCategories.map { $0.id })
-        let worldEntries = entries.filter { entry in
-            if let id = entry.category?.id, worldCategoryIDs.contains(id) {
-                return true
-            }
-            return entry.categoryDefaultKeySnapshot == "worldEvents"
-        }
-
-        worldEntries.forEach { modelContext.delete($0) }
-        worldCategories.forEach { modelContext.delete($0) }
-        try modelContext.save()
-
-        var categoryMap: [UUID: CategoryModel] = [:]
-        for backupCategory in worldPayload.categories {
-            let category = CategoryModel(
-                name: backupCategory.name,
-                colorHex: backupCategory.colorHex,
-                isDefault: backupCategory.isDefault,
-                defaultKey: backupCategory.defaultKey,
-                orderIndex: backupCategory.orderIndex,
-                fields: [],
-                displayFieldIDsData: backupCategory.displayFieldIDsData
-            )
-            category.id = backupCategory.id
-            modelContext.insert(category)
-            categoryMap[category.id] = category
-
-            let restoredFields: [FieldDefinitionModel] = backupCategory.fields.map { backupField in
-                let field = FieldDefinitionModel(
-                    name: backupField.name,
-                    type: FieldType(rawValue: backupField.typeRaw) ?? .text,
-                    customTypeName: backupField.customTypeName,
-                    standardKey: backupField.standardKeyRaw.flatMap { StandardFieldKey(rawValue: $0) },
-                    isStandard: backupField.isStandard,
-                    isRequired: backupField.isRequired,
-                    orderIndex: backupField.orderIndex
-                )
-                field.id = backupField.id
-                field.category = category
-                return field
-            }
-            category.fields = restoredFields
-        }
-
-        for backupEntry in worldPayload.entries {
-            let entry = HistoryEntryModel()
-            entry.id = backupEntry.id
-            modelContext.insert(entry)
-
-            entry.dateUnknown = backupEntry.dateUnknown
-            entry.isOngoing = backupEntry.isOngoing
-            entry.startDate = backupEntry.startDate
-            entry.endDate = backupEntry.endDate
-            entry.url = backupEntry.url
-            entry.comment = backupEntry.comment
-            entry.tags = backupEntry.tags
-            entry.photos = backupEntry.photos
-            entry.isActive = backupEntry.isActive
-            entry.customValuesData = backupEntry.customValuesData
-            entry.customValuesByNameData = backupEntry.customValuesByNameData
-            entry.photosData = backupEntry.photosData
-            entry.categoryNameSnapshot = backupEntry.categoryNameSnapshot
-            entry.categoryDefaultKeySnapshot = backupEntry.categoryDefaultKeySnapshot
-
-            if let categoryID = backupEntry.categoryID, let category = categoryMap[categoryID] {
-                entry.category = category
-            } else if let key = backupEntry.categoryDefaultKeySnapshot,
-                      let category = categoryMap.values.first(where: { $0.defaultKey == key }) {
-                entry.category = category
-            } else if !backupEntry.categoryNameSnapshot.isEmpty,
-                      let category = categoryMap.values.first(where: { $0.name == backupEntry.categoryNameSnapshot }) {
-                entry.category = category
-            }
-        }
-
-        try modelContext.save()
-    }
-
+    /// Removes copies created by iCloud sync / repeated restores.
+    /// Duplicates are deleted (not re-numbered), so they cannot reappear as separate items.
     private func fixDuplicateEntryIDs() -> String {
-        var seen = Set<UUID>()
-        var updatedCount = 0
-        for entry in entries {
-            if seen.contains(entry.id) {
-                entry.id = UUID()
-                updatedCount += 1
-            } else {
-                seen.insert(entry.id)
-            }
-        }
+        let removed: Int
         do {
-            try modelContext.save()
+            removed = try SyncIntegrity.removeDuplicates(in: modelContext, resolveTies: true)
         } catch {
-            return "修正は完了しましたが保存に失敗しました: \(error.localizedDescription)"
+            return "重複データの削除中にエラーが発生しました: \(error.localizedDescription)"
         }
-        if updatedCount == 0 {
-            return "重複IDは見つかりませんでした。"
+        if removed == 0 {
+            return "重複データは見つかりませんでした。"
         }
-        return "重複IDを \(updatedCount) 件修正しました。"
+        return "重複データを \(removed) 件削除しました。"
     }
 }
 
@@ -6942,7 +6650,6 @@ private struct PersonalSettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .navigationTitle("個人設定")
         .onAppear {
             ensureMeta()
         }
@@ -7218,7 +6925,223 @@ private struct CategorySettingsRow: View {
     }
 }
 
-private struct CategorySettingsListView: View {
+// MARK: - Settings (unified)
+
+private enum SettingsTab: String, CaseIterable, Identifiable {
+    case basic
+    case personal
+    case category
+    case data
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .basic: return "基本設定"
+        case .personal: return "個人設定"
+        case .category: return "カテゴリー"
+        case .data: return "データ管理"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .basic: return "gearshape"
+        case .personal: return "person.crop.circle"
+        case .category: return "square.grid.2x2"
+        case .data: return "externaldrive"
+        }
+    }
+}
+
+/// Entry point for the unified settings screen. Used by the iOS detail view and the macOS Settings scene.
+struct AppSettingsView: View {
+    /// Called after a restore / world-events update replaced data, so the caller can return to the list.
+    var onDataReplaced: () -> Void = {}
+
+    var body: some View {
+        CategorySettingsView(onDataReplaced: onDataReplaced)
+    }
+}
+
+/// Pill-shaped segmented bar with an icon above each label (iOS).
+private struct SettingsTabBar: View {
+    @Binding var selection: SettingsTab
+    @Namespace private var highlight
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(SettingsTab.allCases) { tab in
+                let isSelected = tab == selection
+                Button {
+                    withAnimation(.snappy(duration: 0.25)) {
+                        selection = tab
+                    }
+                } label: {
+                    VStack(spacing: 3) {
+                        Image(systemName: tab.systemImage)
+                            .font(.system(size: 20, weight: .semibold))
+                        Text(tab.title)
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(Color.accentColor.opacity(0.15))
+                                .matchedGeometryEffect(id: "selected", in: highlight)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .glassEffect(.regular, in: .capsule)
+    }
+}
+
+/// Circular profile image taken from 個人設定.
+private struct ProfileAvatarView: View {
+    var data: Data
+    var size: CGFloat = 72
+
+    var body: some View {
+        Group {
+            if !data.isEmpty, let image = platformImage {
+                image
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "person.crop.circle.fill")
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(Circle().stroke(Color.secondary.opacity(0.25), lineWidth: 1))
+    }
+
+    private var platformImage: Image? {
+#if os(iOS)
+        cachedUIImage(from: data, maxPixelSize: 480, kind: "profile-photo").map { Image(uiImage: $0) }
+#else
+        cachedNSImage(from: data, maxPixelSize: 480, kind: "profile-photo").map { Image(nsImage: $0) }
+#endif
+    }
+}
+
+private struct BasicSettingsView: View {
+    var meta: AppMeta?
+    var onChangeInitialEntryLimit: (Int) -> Void
+
+    @AppStorage(AppLockController.enabledKey) private var appLockEnabled = false
+    @State private var lockErrorMessage = ""
+    @State private var showingLockError = false
+
+    private var displayName: String {
+        guard let meta else { return "" }
+        let name = [meta.lastName, meta.firstName]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return name.isEmpty ? meta.ownerName : name
+    }
+
+    private var versionText: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "-"
+    }
+
+    private var buildText: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "-"
+    }
+
+    var body: some View {
+        let biometry = BiometricAuth.biometryName()
+        Form {
+            Section("プロフィール") {
+                HStack(spacing: 16) {
+                    ProfileAvatarView(data: meta?.profilePhotoData ?? Data())
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(displayName.isEmpty ? "名前未設定" : displayName)
+                            .font(.title3.weight(.semibold))
+                        Text("写真と名前は「個人設定」で変更できます。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            Section {
+                let current = meta?.initialEntryLimit ?? 20
+                Stepper(
+                    value: Binding(get: { current }, set: { onChangeInitialEntryLimit($0) }),
+                    in: 5...200,
+                    step: 5
+                ) {
+                    LabeledContent("初期表示件数", value: "\(current)件")
+                }
+            } header: {
+                Text("表示")
+            } footer: {
+                Text("年表/一覧の初期表示件数です。")
+            }
+
+            Section {
+                Toggle(isOn: Binding(
+                    get: { appLockEnabled },
+                    set: { newValue in setAppLock(newValue) }
+                )) {
+                    Label("\(biometry)でロック", systemImage: BiometricAuth.biometrySystemImage())
+                }
+            } header: {
+                Text("セキュリティ")
+            } footer: {
+                Text("オンにすると、起動時とアプリに戻ったときに\(biometry)での解除が必要になります。")
+            }
+
+            Section("アプリ情報") {
+                LabeledContent("バージョン", value: versionText)
+                LabeledContent("ビルド", value: buildText)
+            }
+        }
+        .formStyle(.grouped)
+        .alert("ロックを設定できません", isPresented: $showingLockError) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(lockErrorMessage)
+        }
+    }
+
+    private func setAppLock(_ enabled: Bool) {
+        guard enabled else {
+            appLockEnabled = false
+            return
+        }
+        guard BiometricAuth.canAuthenticate() else {
+            lockErrorMessage = "この端末では\(BiometricAuth.biometryName())またはパスコードが設定されていません。"
+            showingLockError = true
+            return
+        }
+        // Confirm the user can actually unlock before turning the lock on.
+        Task {
+            if await BiometricAuth.authenticate(reason: "アプリのロックを有効にします") {
+                appLockEnabled = true
+            }
+        }
+    }
+}
+
+private struct CategorySettingsSectionView: View {
     var categories: [CategoryModel]
     var entryCountByID: [UUID: Int]
     var isProtected: (CategoryModel) -> Bool
@@ -7227,124 +7150,287 @@ private struct CategorySettingsListView: View {
     var onMoveDown: (CategoryModel) -> Void
     var onMove: (IndexSet, Int) -> Void
     var onAdd: () -> Void
-    var onBackup: () -> Void
-    var onRestore: () -> Void
-    var onFixID: () -> Void
-    var onDedupCategories: () -> Void
-    var onSeedDummy: () -> Void
     var onRequestDelete: (CategoryModel) -> Void
-    var onExportFile: () -> Void = {}
-    var onImportFile: () -> Void = {}
-    var onWorldExport: () -> Void = {}
-    var onWorldImport: () -> Void = {}
-    var onWorldDownload: () -> Void = {}
-    var initialEntryLimit: Int = 20
-    var onChangeInitialEntryLimit: (Int) -> Void = { _ in }
 
     var body: some View {
-        HStack {
-            List {
-                Section("表示設定") {
-                    let limitBinding = Binding<Int>(
-                        get: { initialEntryLimit },
-                        set: { onChangeInitialEntryLimit($0) }
+        Form {
+            Section {
+                ForEach(categories) { category in
+                    let protected = isProtected(category)
+                    CategorySettingsRow(
+                        category: category,
+                        entryCount: entryCountByID[category.id] ?? 0,
+                        isProtected: protected,
+                        onSelect: { onSelect(category) },
+                        onMoveUp: { onMoveUp(category) },
+                        onMoveDown: { onMoveDown(category) }
                     )
-                    Stepper(value: limitBinding, in: 5...200, step: 5) {
-                        HStack {
-                            Text("初期表示件数")
-                            Spacer()
-                            Text("\(initialEntryLimit)件")
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text("年表/一覧の初期表示件数です。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section("カテゴリー設定") {
-                    ForEach(categories) { category in
-                        let protected = isProtected(category)
-                        CategorySettingsRow(
-                            category: category,
-                            entryCount: entryCountByID[category.id] ?? 0,
-                            isProtected: protected,
-                            onSelect: { onSelect(category) },
-                            onMoveUp: { onMoveUp(category) },
-                            onMoveDown: { onMoveDown(category) }
-                        )
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if !protected {
-                                Button(role: .destructive) {
-                                    onRequestDelete(category)
-                                } label: {
-                                    Text("削除")
-                                }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if !protected {
+                            Button(role: .destructive) {
+                                onRequestDelete(category)
+                            } label: {
+                                Text("削除")
                             }
                         }
                     }
-#if os(iOS)
-                    .onMove(perform: onMove)
-#endif
-                    Button(action: onAdd) {
-                        Label("新規カテゴリー追加", systemImage: "plus")
-                    }
                 }
-
-                Section("データ管理") {
-                    Button(action: onBackup) {
-                        Label("今すぐバックアップ", systemImage: "externaldrive.badge.checkmark")
-                    }
-
-                    Button(action: onRestore) {
-                        Label("バックアップから復元", systemImage: "arrow.clockwise")
-                    }
-
-#if DEBUG
-                    Button(action: onFixID) {
-                        Label("ID重複を修正(臨時)", systemImage: "wand.and.stars")
-                    }
-
-                    Button(action: onDedupCategories) {
-                        Label("重複カテゴリを統合(臨時)", systemImage: "rectangle.3.offgrid.bubble.left")
-                    }
+#if os(iOS)
+                .onMove(perform: onMove)
 #endif
+            } footer: {
+                Text("カテゴリーをタップすると名前・色・項目を編集できます。")
+            }
 
-#if DEBUG
-                    Button(action: onWorldExport) {
-                        Label("世の中の出来事を書き出し", systemImage: "globe.asia.australia.fill")
-                    }
-#endif
-
-                    Button(action: onWorldImport) {
-                        Label("世の中の出来事を取り込み", systemImage: "globe.asia.australia")
-                    }
-
-                    Button(action: onWorldDownload) {
-                        Label("世の中の出来事を最新ダウンロード", systemImage: "arrow.down.circle")
-                    }
-
-                    Button(action: onExportFile) {
-                        Label("ファイルに書き出し", systemImage: "square.and.arrow.up")
-                    }
-
-                    Button(action: onImportFile) {
-                        Label("ファイルから取り込み", systemImage: "square.and.arrow.down")
-                    }
-#if DEBUG
-                    Button(action: onSeedDummy) {
-                        Label("スクショ用ダミーデータ投入", systemImage: "sparkles")
-                    }
-#endif
+            Section {
+                Button(action: onAdd) {
+                    Label("新規カテゴリー追加", systemImage: "plus")
                 }
             }
-            .font(.title3)
-            .frame(maxWidth: 400)
-            .padding(.vertical, 8)
-            Spacer(minLength: 0)
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct DataManagementSectionView: View {
+    var legacyWorldEntryCount: Int
+    var hasLegacyWorldCategory: Bool
+    var onDeleteLegacyWorld: () -> Void
+    var onExportFile: () -> Void
+    var onImportFile: () -> Void
+    var onFixDuplicates: () -> Void
+    var onWorldExport: () -> Void
+
+    private var worldEventStore: WorldEventStockStore { .shared }
+
+    var body: some View {
+        Form {
+            Section {
+                Button {
+                    Task { await worldEventStore.refresh() }
+                } label: {
+                    HStack {
+                        Label("世の中の動きを更新", systemImage: "globe.asia.australia")
+                        if worldEventStore.isLoading {
+                            Spacer()
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(worldEventStore.isLoading)
+            } header: {
+                Text("世の中の動き")
+            } footer: {
+                Text(worldEventStatusText)
+            }
+
+            if hasLegacyWorldCategory || legacyWorldEntryCount > 0 {
+                Section {
+                    Button(role: .destructive, action: onDeleteLegacyWorld) {
+                        Label("旧「世の中の出来事」を削除（\(legacyWorldEntryCount)件）", systemImage: "trash")
+                    }
+                } footer: {
+                    Text("「世の中の出来事」カテゴリは廃止され、年表の「世の中の動き」に置き換わりました。旧データが不要になったら削除してください。")
+                }
+            }
+
+            Section {
+                Button(action: onExportFile) {
+                    Label("データのバックアップ", systemImage: "square.and.arrow.up")
+                }
+                Button(action: onImportFile) {
+                    Label("バックアップからの復元", systemImage: "square.and.arrow.down")
+                }
+            } header: {
+                Text("バックアップ")
+            } footer: {
+                Text("すべてのデータをファイルに書き出し、そのファイルから復元できます。")
+            }
+
+            Section {
+                Button(action: onFixDuplicates) {
+                    Label("重複データを削除", systemImage: "wand.and.stars")
+                }
+#if DEBUG
+                Button(action: onWorldExport) {
+                    Label("旧「世の中の出来事」を書き出し（移行用）", systemImage: "globe.asia.australia.fill")
+                }
+#endif
+            } header: {
+                Text("メンテナンス")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private var worldEventStatusText: String {
+        if let message = worldEventStore.lastErrorMessage, worldEventStore.events.isEmpty {
+            return "取得に失敗しました: \(message)"
+        }
+        guard let generatedAt = worldEventStore.generatedAt else {
+            return "年表に表示する世の中の出来事を取得します。"
+        }
+        return "\(worldEventStore.events.count)件・\(generatedAt.formatted(date: .abbreviated, time: .shortened)) 更新"
+    }
+}
+
+// MARK: - App lock (Face ID / Touch ID)
+
+enum BiometricAuth {
+    nonisolated static func biometryType() -> LABiometryType {
+        let context = LAContext()
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
+        return context.biometryType
+    }
+
+    nonisolated static func biometryName() -> String {
+        switch biometryType() {
+        case .faceID: return "Face ID"
+        case .touchID: return "Touch ID"
+        case .opticID: return "Optic ID"
+        default: return "パスコード"
+        }
+    }
+
+    nonisolated static func biometrySystemImage() -> String {
+        switch biometryType() {
+        case .faceID: return "faceid"
+        case .touchID: return "touchid"
+        case .opticID: return "opticid"
+        default: return "lock"
+        }
+    }
+
+    /// Biometrics with passcode fallback, so the user is never locked out.
+    nonisolated static func canAuthenticate() -> Bool {
+        LAContext().canEvaluatePolicy(.deviceOwnerAuthentication, error: nil)
+    }
+
+    nonisolated static func authenticate(reason: String) async -> Bool {
+        let context = LAContext()
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: nil) else { return false }
+        do {
+            return try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+        } catch {
+            return false
         }
     }
 }
+
+@MainActor
+@Observable
+final class AppLockController {
+    static let shared = AppLockController()
+    static let enabledKey = "appLockEnabled"
+
+    private(set) var isLocked: Bool
+    private var needsPrompt: Bool
+    private var isAuthenticating = false
+
+    private init() {
+        let enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
+        isLocked = enabled
+        needsPrompt = enabled
+    }
+
+    private var isEnabled: Bool {
+        UserDefaults.standard.bool(forKey: Self.enabledKey)
+    }
+
+    func lockIfEnabled() {
+        guard isEnabled else { return }
+        isLocked = true
+        needsPrompt = true
+    }
+
+    /// Prompts automatically only once per lock (avoids prompt loops after a cancel).
+    func promptIfNeeded() async {
+        guard needsPrompt else { return }
+        needsPrompt = false
+        await unlock()
+    }
+
+    func unlock() async {
+        guard isLocked, !isAuthenticating else { return }
+        // If the lock was turned off or authentication is no longer possible
+        // (e.g. passcode removed), don't keep the user out of their data.
+        guard isEnabled, BiometricAuth.canAuthenticate() else {
+            isLocked = false
+            return
+        }
+        isAuthenticating = true
+        let success = await BiometricAuth.authenticate(reason: "じぶん年表のロックを解除します")
+        isAuthenticating = false
+        if success {
+            isLocked = false
+        }
+    }
+}
+
+private struct AppLockGate: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    private let lock = AppLockController.shared
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if lock.isLocked {
+                    AppLockView {
+                        Task { await lock.unlock() }
+                    }
+                    .transition(.opacity)
+                }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                switch newPhase {
+                case .background:
+                    lock.lockIfEnabled()
+                case .active:
+                    Task { await lock.promptIfNeeded() }
+                default:
+                    break
+                }
+            }
+            .task {
+                await lock.promptIfNeeded()
+            }
+    }
+}
+
+extension View {
+    /// Covers the view with a lock screen while the app is locked.
+    func appLockGate() -> some View {
+        modifier(AppLockGate())
+    }
+}
+
+private struct AppLockView: View {
+    var onUnlock: () -> Void
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.background)
+                .ignoresSafeArea()
+            VStack(spacing: 20) {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 48))
+                    .foregroundStyle(.secondary)
+                Text("じぶん年表はロックされています")
+                    .font(.headline)
+                Button {
+                    onUnlock()
+                } label: {
+                    Label("\(BiometricAuth.biometryName())でロック解除", systemImage: BiometricAuth.biometrySystemImage())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.glassProminent)
+            }
+        }
+    }
+}
+
 
 private struct AuditLogShareView: View {
     var text: String
@@ -8145,7 +8231,7 @@ private struct PreviewPhotoMosaic: View {
 
     private var idealMosaicWidth: CGFloat {
 #if os(iOS)
-        UIScreen.main.bounds.width * 0.92
+        360
 #else
         900
 #endif
@@ -8217,6 +8303,13 @@ private struct PreviewPhotoMosaic: View {
         .onTapGesture {
             selectedIndex = index
             showingDetail = true
+        }
+        .contextMenu {
+            Button {
+                Task { await PhotoDownloader.download(data, index: index) }
+            } label: {
+                Label(PhotoDownloader.actionTitle, systemImage: "square.and.arrow.down")
+            }
         }
     }
 
@@ -8291,6 +8384,106 @@ private struct PreviewPhotoGridIOS: View {
 }
 #endif
 
+/// Saves the original photo data: to the Photos library on iOS, to a user-chosen file on macOS.
+private enum PhotoDownloader {
+    enum Result {
+        case saved
+        case cancelled
+        case failed(String)
+    }
+
+#if os(iOS)
+    static let actionTitle = "写真に保存"
+#else
+    static let actionTitle = "画像をダウンロード"
+#endif
+
+    /// File extension / type detected from the image bytes (falls back to JPEG).
+    static func fileType(for data: Data) -> UTType {
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let identifier = CGImageSourceGetType(source) as String?,
+           let type = UTType(identifier) {
+            return type
+        }
+        return .jpeg
+    }
+
+    @discardableResult
+    static func download(_ data: Data, index: Int) async -> Result {
+#if os(iOS)
+        do {
+            try await saveToPhotoLibrary(data)
+            return .saved
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+#else
+        let type = fileType(for: data)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [type]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = "じぶん年表_\(formatter.string(from: Date()))_\(index + 1).\(type.preferredFilenameExtension ?? "jpg")"
+        guard panel.runModal() == .OK, let url = panel.url else { return .cancelled }
+        do {
+            try data.write(to: url, options: .atomic)
+            return .saved
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+#endif
+    }
+
+#if os(iOS)
+    nonisolated private static func saveToPhotoLibrary(_ data: Data) async throws {
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCreationRequest.forAsset().addResource(with: .photo, data: data, options: nil)
+        }
+    }
+#endif
+}
+
+private struct PhotoDownloadButton: View {
+    var data: Data
+    var index: Int
+
+    @State private var resultMessage = ""
+    @State private var showingResult = false
+
+    var body: some View {
+        Button {
+            Task {
+                switch await PhotoDownloader.download(data, index: index) {
+                case .saved:
+#if os(iOS)
+                    resultMessage = "写真ライブラリに保存しました。"
+#else
+                    resultMessage = "画像を保存しました。"
+#endif
+                    showingResult = true
+                case .cancelled:
+                    break
+                case .failed(let message):
+                    resultMessage = "保存できませんでした: \(message)"
+                    showingResult = true
+                }
+            }
+        } label: {
+            Image(systemName: "square.and.arrow.down")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 36, height: 36)
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .help(PhotoDownloader.actionTitle)
+        .accessibilityLabel(PhotoDownloader.actionTitle)
+        .alert(resultMessage, isPresented: $showingResult) {
+            Button("OK", role: .cancel) { }
+        }
+    }
+}
+
 private struct PhotoDetailOverlayContent: View {
     var photoData: [Data]
     @Binding var selectedIndex: Int
@@ -8306,20 +8499,30 @@ private struct PhotoDetailOverlayContent: View {
     @ViewBuilder
     private var photoContent: some View {
 #if os(iOS)
-        if let image = photoData[safe: selectedIndex].flatMap({ cachedUIImage(from: $0, maxPixelSize: 2400, kind: "preview-full") }) {
+        if let data = photoData[safe: selectedIndex],
+           let image = cachedUIImage(from: data, maxPixelSize: 2400, kind: "preview-full") {
             Image(uiImage: image)
                 .resizable()
                 .scaledToFit()
                 .contentShape(Rectangle())
                 .onTapGesture { }
+                .overlay(alignment: .topTrailing) {
+                    PhotoDownloadButton(data: data, index: selectedIndex)
+                        .padding(10)
+                }
         }
 #else
-        if let image = photoData[safe: selectedIndex].flatMap({ cachedNSImage(from: $0, maxPixelSize: 2400, kind: "preview-full") }) {
+        if let data = photoData[safe: selectedIndex],
+           let image = cachedNSImage(from: data, maxPixelSize: 2400, kind: "preview-full") {
             Image(nsImage: image)
                 .resizable()
                 .scaledToFit()
                 .contentShape(Rectangle())
                 .onTapGesture { }
+                .overlay(alignment: .topTrailing) {
+                    PhotoDownloadButton(data: data, index: selectedIndex)
+                        .padding(10)
+                }
         }
 #endif
     }
@@ -9480,8 +9683,8 @@ private struct EntryEditorView: View {
                     )
                     let options = comboBoxOptions(for: field)
                     if !options.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
+                        // Wraps onto multiple lines so every option is reachable (also with a mouse).
+                        SearchTagFlowLayout(spacing: 6, lineSpacing: 6) {
                                 ForEach(options, id: \.self) { option in
                                     Button {
                                         entry.setValue(.text(option), for: field, category: category)
@@ -9496,8 +9699,8 @@ private struct EntryEditorView: View {
                                     }
                                     .buttonStyle(.plain)
                                 }
-                            }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
             }
@@ -9674,14 +9877,8 @@ private struct EntryEditorView: View {
 
     private func loadData(from provider: NSItemProvider, typeIdentifier: String) async -> Data? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: typeIdentifier, options: nil) { item, _ in
-                if let data = item as? Data {
-                    continuation.resume(returning: data)
-                } else if let url = item as? URL {
-                    continuation.resume(returning: try? Data(contentsOf: url))
-                } else {
-                    continuation.resume(returning: nil)
-                }
+            provider.loadDataRepresentation(forTypeIdentifier: typeIdentifier) { data, _ in
+                continuation.resume(returning: data)
             }
         }
     }

@@ -8,16 +8,16 @@
 
 /* Begin PBXBuildFile section */
 		CC14E07E2F6969A800515936 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC14E07D2F6969A800515936 /* Models.swift */; };
+		CC171FEC30D17F9F001C562E /* MyHistoryIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = CC171FEB30D17F9F001C562E /* MyHistoryIcon.icon */; };
+		CC171FED30D17F9F001C562E /* MyHistoryIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = CC171FEB30D17F9F001C562E /* MyHistoryIcon.icon */; };
 		CC6207A82F6A9E8200AFB263 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC14E07D2F6969A800515936 /* Models.swift */; };
-		CC64F77F2F94D0B400E7CA14 /* MyHistoryIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = CC64F77E2F94D0B400E7CA14 /* MyHistoryIcon.icon */; };
-		CC64F7802F94D0B400E7CA14 /* MyHistoryIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = CC64F77E2F94D0B400E7CA14 /* MyHistoryIcon.icon */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		CC14E07D2F6969A800515936 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		CC171FEB30D17F9F001C562E /* MyHistoryIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = MyHistoryIcon.icon; sourceTree = "<group>"; };
 		CC1B9D012F69496400D212A6 /* My History.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "My History.app"; sourceTree = BUILT_PRODUCTS_DIR; };
-		CC62079B2F6A9E1C00AFB263 /* My History- personal.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "My History- personal.app"; sourceTree = BUILT_PRODUCTS_DIR; };
-		CC64F77E2F94D0B400E7CA14 /* MyHistoryIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = MyHistoryIcon.icon; sourceTree = "<group>"; };
+		CC62079B2F6A9E1C00AFB263 /* じぶん年表.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "じぶん年表.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -71,7 +71,7 @@
 				CC62079C2F6A9E1C00AFB263 /* My History for Mac */,
 				CC1B9D022F69496400D212A6 /* Products */,
 				CC14E07D2F6969A800515936 /* Models.swift */,
-				CC64F77E2F94D0B400E7CA14 /* MyHistoryIcon.icon */,
+				CC171FEB30D17F9F001C562E /* MyHistoryIcon.icon */,
 			);
 			sourceTree = "<group>";
 		};
@@ -79,7 +79,7 @@
 			isa = PBXGroup;
 			children = (
 				CC1B9D012F69496400D212A6 /* My History.app */,
-				CC62079B2F6A9E1C00AFB263 /* My History- personal.app */,
+				CC62079B2F6A9E1C00AFB263 /* じぶん年表.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -128,7 +128,7 @@
 			packageProductDependencies = (
 			);
 			productName = "My History for Mac";
-			productReference = CC62079B2F6A9E1C00AFB263 /* My History- personal.app */;
+			productReference = CC62079B2F6A9E1C00AFB263 /* じぶん年表.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -139,7 +139,7 @@
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 2630;
-				LastUpgradeCheck = 2630;
+				LastUpgradeCheck = 2700;
 				TargetAttributes = {
 					CC1B9D002F69496400D212A6 = {
 						CreatedOnToolsVersion = 26.3;
@@ -174,7 +174,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				CC64F77F2F94D0B400E7CA14 /* MyHistoryIcon.icon in Resources */,
+				CC171FED30D17F9F001C562E /* MyHistoryIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -182,7 +182,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				CC64F7802F94D0B400E7CA14 /* MyHistoryIcon.icon in Resources */,
+				CC171FEC30D17F9F001C562E /* MyHistoryIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -268,6 +268,7 @@
 				NEW_SETTING = "";
 				ONLY_ACTIVE_ARCH = YES;
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 			};
@@ -326,6 +327,7 @@
 				MTL_FAST_MATH = YES;
 				NEW_SETTING = "";
 				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				VALIDATE_PRODUCT = YES;
 			};
@@ -339,11 +341,14 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = "My History/My History.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 23;
 				DEVELOPMENT_TEAM = T7NYCH5XE2;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "My-History-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "じぶん年表";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.lifestyle";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "アプリのロック解除にFace IDを使用します。";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "写真を表示するために写真へのアクセスが必要です。";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "年表の写真候補を表示するために写真へのアクセスが必要です。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -352,11 +357,12 @@
 				INFOPLIST_KEY_UILaunchStoryboardName = /Users/oyabu/Desktop/MyHistory.icon;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2.7;
+				MARKETING_VERSION = 1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.MasayukiOyabu.My-History";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -377,11 +383,14 @@
 				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = YES;
 				CODE_SIGN_ENTITLEMENTS = "My History/My History.entitlements";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 23;
 				DEVELOPMENT_TEAM = T7NYCH5XE2;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = "My-History-Info.plist";
+				INFOPLIST_KEY_CFBundleDisplayName = "じぶん年表";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.lifestyle";
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "アプリのロック解除にFace IDを使用します。";
 				INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription = "写真を表示するために写真へのアクセスが必要です。";
 				INFOPLIST_KEY_NSPhotoLibraryUsageDescription = "年表の写真候補を表示するために写真へのアクセスが必要です。";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
@@ -390,11 +399,12 @@
 				INFOPLIST_KEY_UILaunchStoryboardName = /Users/oyabu/Desktop/MyHistory.icon;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.2.7;
+				MARKETING_VERSION = 1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.MasayukiOyabu.My-History";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -416,12 +426,13 @@
 				CODE_SIGN_ENTITLEMENTS = "My History for Mac/My History for Mac.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 23;
+				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = T7NYCH5XE2;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
-				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
 				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
@@ -432,7 +443,9 @@
 				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
 				ENABLE_RESOURCE_ACCESS_USB = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
+				EXECUTABLE_NAME = JibunNenpyo;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "じぶん年表";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.lifestyle";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -442,10 +455,11 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 26.2;
-				MARKETING_VERSION = 1.2.7;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.MasayukiOyabu.My-History-for-Mac";
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_MODULE_NAME = My_History__personal;
+				PRODUCT_NAME = "じぶん年表";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
@@ -466,12 +480,13 @@
 				CODE_SIGN_ENTITLEMENTS = "My History for Mac/My History for Mac.entitlements";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 17;
+				CURRENT_PROJECT_VERSION = 23;
+				DEAD_CODE_STRIPPING = YES;
 				DEVELOPMENT_TEAM = T7NYCH5XE2;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_INCOMING_NETWORK_CONNECTIONS = NO;
-				ENABLE_OUTGOING_NETWORK_CONNECTIONS = NO;
+				ENABLE_OUTGOING_NETWORK_CONNECTIONS = YES;
 				ENABLE_PREVIEWS = YES;
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = NO;
 				ENABLE_RESOURCE_ACCESS_BLUETOOTH = NO;
@@ -482,7 +497,9 @@
 				ENABLE_RESOURCE_ACCESS_PRINTING = NO;
 				ENABLE_RESOURCE_ACCESS_USB = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
+				EXECUTABLE_NAME = JibunNenpyo;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_CFBundleDisplayName = "じぶん年表";
 				INFOPLIST_KEY_ITSAppUsesNonExemptEncryption = NO;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.lifestyle";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
@@ -492,10 +509,11 @@
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 26.2;
-				MARKETING_VERSION = 1.2.7;
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.6;
 				PRODUCT_BUNDLE_IDENTIFIER = "com.MasayukiOyabu.My-History-for-Mac";
-				PRODUCT_NAME = "$(TARGET_NAME)";
+				PRODUCT_MODULE_NAME = My_History__personal;
+				PRODUCT_NAME = "じぶん年表";
 				REGISTER_APP_GROUPS = YES;
 				SDKROOT = macosx;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Scheme
-   LastUpgradeVersion = "2630"
+   LastUpgradeVersion = "2700"
    version = "2.2">
    <BuildAction
       parallelizeBuildables = "YES"
@@ -25,7 +25,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "CC62079A2F6A9E1C00AFB263"
-               BuildableName = "My History- personal.app"
+               BuildableName = "&#x3057;&#x3099;&#x3075;&#x3099;&#x3093;&#x5e74;&#x8868;.app"
                BlueprintName = "My History- personal"
                ReferencedContainer = "container:My History.xcodeproj">
             </BuildableReference>
@@ -54,7 +54,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "CC62079A2F6A9E1C00AFB263"
-            BuildableName = "My History- personal.app"
+            BuildableName = "&#x3057;&#x3099;&#x3075;&#x3099;&#x3093;&#x5e74;&#x8868;.app"
             BlueprintName = "My History- personal"
             ReferencedContainer = "container:My History.xcodeproj">
          </BuildableReference>
@@ -71,7 +71,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "CC62079A2F6A9E1C00AFB263"
-            BuildableName = "My History- personal.app"
+            BuildableName = "&#x3057;&#x3099;&#x3075;&#x3099;&#x3093;&#x5e74;&#x8868;.app"
             BlueprintName = "My History- personal"
             ReferencedContainer = "container:My History.xcodeproj">
          </BuildableReference>

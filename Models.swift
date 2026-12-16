@@ -1,6 +1,7 @@
 import SwiftUI
 import SwiftData
 import Foundation
+import CoreData
 #if os(iOS)
 import UIKit
 #endif
@@ -17,6 +18,9 @@ final class CategoryModel {
     var defaultKey: String? = nil
     var displayFieldIDsData: Data = Data()
     var orderIndex: Int = 0
+    /// Time of the restore that last wrote this record. Used as a deterministic,
+    /// cross-device tie breaker when CloudKit sync produces copies with the same `id`.
+    var restoreStamp: Date? = nil
 
     @Relationship(deleteRule: .cascade, inverse: \FieldDefinitionModel.category)
     var fields: [FieldDefinitionModel]? = []
@@ -245,6 +249,8 @@ final class FieldDefinitionModel {
     var isStandard: Bool = false
     var isRequired: Bool = false
     var orderIndex: Int = 0
+    /// See `CategoryModel.restoreStamp`.
+    var restoreStamp: Date? = nil
 
     var category: CategoryModel?
 
@@ -286,7 +292,12 @@ final class HistoryEntryModel {
     var isActive: Bool = true
     var customValuesData: Data = Data()
     var customValuesByNameData: Data = Data()
+    /// JSON-encoded photo list. Stored outside the SQLite file so the database (and its
+    /// WAL) stays small; existing inline values move out the next time they are written.
+    @Attribute(.externalStorage)
     var photosData: Data = Data()
+    /// See `CategoryModel.restoreStamp`.
+    var restoreStamp: Date? = nil
 
     init(category: CategoryModel? = nil) {
         self.id = UUID()
@@ -425,12 +436,38 @@ final class HistoryEntryModel {
         updateCategorySnapshot(category: category)
     }
 
+    /// Encoder for `photosData`. `.withoutEscapingSlashes` makes the bytes differ from data
+    /// written by older versions (which escaped "/" in base64 as "\/"). That difference is
+    /// what lets `externalizePhotosIfNeeded()` detect and rewrite legacy inline values.
+    static func makePhotoEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        return encoder
+    }
+
     func setPhotos(_ dataList: [Data]) {
         do {
-            photosData = try JSONEncoder().encode(dataList)
+            photosData = try Self.makePhotoEncoder().encode(dataList)
         } catch {
             photosData = Data()
         }
+    }
+
+    /// Rewrites `photosData` in the current encoding so Core Data stores it in external
+    /// storage instead of inside the SQLite file. Core Data only writes values that changed,
+    /// so re-assigning identical bytes would not move anything.
+    /// - Returns: `true` if the value was rewritten (it will be saved and synced again).
+    @discardableResult
+    func externalizePhotosIfNeeded() -> Bool {
+        guard !photosData.isEmpty,
+              let list = try? JSONDecoder().decode([Data].self, from: photosData),
+              !list.isEmpty,
+              let reencoded = try? Self.makePhotoEncoder().encode(list),
+              reencoded != photosData else {
+            return false
+        }
+        photosData = reencoded
+        return true
     }
 
     func photoDataList() -> [Data] {
@@ -677,24 +714,14 @@ enum DefaultCategoryFactory {
                     (name: "ビル名", type: .text, isRequired: false)
                 ]
             ),
-            makeCategory(
-                name: "世の中の出来事",
-                defaultKey: "worldEvents",
-                colorHex: "#AF52DE",
-                isDefault: true,
-                orderIndex: 3,
-                displayFieldNames: ["どこで", "出来事"],
-                customFields: [
-                    (name: "どこで", type: .comboBox, isRequired: true),
-                    (name: "出来事", type: .text, isRequired: true)
-                ]
-            ),
+            // "世の中の出来事" (defaultKey "worldEvents") was retired: world events now come from
+            // the published stock (`WorldEventStockStore`) and are no longer stored per user.
             makeCategory(
                 name: "個人の出来事",
                 defaultKey: "personalEvents",
                 colorHex: "#5AC8FA",
                 isDefault: true,
-                orderIndex: 4,
+                orderIndex: 3,
                 displayFieldNames: ["どこで", "出来事"],
                 customFields: [
                     (name: "どこで", type: .comboBox, isRequired: true),
@@ -759,8 +786,6 @@ enum DefaultCategoryFactory {
             return "education"
         case "住まい":
             return "residence"
-        case "世の中の出来事":
-            return "worldEvents"
         case "個人の出来事":
             return "personalEvents"
         default:
@@ -776,8 +801,6 @@ enum DefaultCategoryFactory {
             return ["会社名", "部署名"]
         case "住まい":
             return ["住まいタイトル", "都道府県"]
-        case "世の中の出来事":
-            return ["どこで", "出来事"]
         case "個人の出来事":
             return ["どこで", "出来事"]
         default:
@@ -1215,6 +1238,446 @@ enum BackupStore {
     }
 }
 
+/// Keeps CloudKit-synced data free of duplicates caused by restoring backups.
+///
+/// SwiftData + CloudKit cannot enforce unique constraints, and CloudKit identifies records by an
+/// internal record name rather than our `id` property. The old restore deleted everything and
+/// re-inserted it, so every restore created brand-new CloudKit records. When restores ran on
+/// several devices before they had synced, each device produced its own copy of every item with
+/// the same `id`, and after sync the data appeared two or three times.
+///
+/// - `restore` updates existing records that have a matching `id` instead of re-inserting them,
+///   and stamps every restored record with `restoreStamp`.
+/// - `removeDuplicates` resolves records that share an `id` by keeping the copy with the newest
+///   `restoreStamp`. The stamp is synced, so every device picks the same copy and devices never
+///   delete each other's keeper. When the choice is ambiguous (equal stamps) the automatic pass
+///   skips the group; the manual cleanup (`resolveTies: true`) handles it on a single device.
+enum SyncIntegrity {
+    enum RestoreScope {
+        /// Replace all categories and entries with the backup.
+        case all
+        /// Replace only the world-events category and its entries.
+        case worldEvents
+    }
+
+    static let worldEventsKey = "worldEvents"
+
+    // MARK: Restore
+
+    static func restore(_ payload: BackupPayload, scope: RestoreScope, in context: ModelContext) throws {
+        let stamp = Date()
+        let localCategories = try context.fetch(FetchDescriptor<CategoryModel>())
+        let localFields = try context.fetch(FetchDescriptor<FieldDefinitionModel>())
+        let localEntries = try context.fetch(FetchDescriptor<HistoryEntryModel>())
+
+        let categoriesByID = Dictionary(grouping: localCategories, by: \.id)
+        let fieldsByID = Dictionary(grouping: localFields, by: \.id)
+        let entriesByID = Dictionary(grouping: localEntries, by: \.id)
+
+        // Decide what is in scope before anything is mutated.
+        let categoryInScope: (CategoryModel) -> Bool = { category in
+            scope == .all || category.defaultKey == worldEventsKey
+        }
+        let entryInScope: (HistoryEntryModel) -> Bool = { entry in
+            if scope == .all { return true }
+            return entry.category?.defaultKey == worldEventsKey || entry.categoryDefaultKeySnapshot == worldEventsKey
+        }
+        let fieldInScope: (FieldDefinitionModel) -> Bool = { field in
+            guard let category = field.category else { return true }
+            return categoryInScope(category)
+        }
+        let scopedCategories = localCategories.filter(categoryInScope)
+        let scopedFields = localFields.filter(fieldInScope)
+        let scopedEntries = localEntries.filter(entryInScope)
+
+        var kept = Set<PersistentIdentifier>()
+        var categoryMap: [UUID: CategoryModel] = [:]
+        var restoredFieldIDs = Set<UUID>()
+
+        for backupCategory in payload.categories {
+            // Backups taken while data was duplicated can contain the same id more than once.
+            guard categoryMap[backupCategory.id] == nil else { continue }
+
+            let category: CategoryModel
+            if let existing = preferredCopy(categoriesByID[backupCategory.id] ?? [], stamp: \.restoreStamp, score: { categoryScore($0) }) {
+                category = existing
+            } else {
+                category = CategoryModel(
+                    name: backupCategory.name,
+                    colorHex: backupCategory.colorHex,
+                    isDefault: backupCategory.isDefault
+                )
+                category.id = backupCategory.id
+                context.insert(category)
+            }
+            category.name = backupCategory.name
+            category.colorHex = backupCategory.colorHex
+            category.isDefault = backupCategory.isDefault
+            category.defaultKey = backupCategory.defaultKey
+            category.orderIndex = backupCategory.orderIndex
+            category.displayFieldIDsData = backupCategory.displayFieldIDsData
+            category.restoreStamp = stamp
+            categoryMap[backupCategory.id] = category
+            kept.insert(category.persistentModelID)
+
+            var restoredFields: [FieldDefinitionModel] = []
+            for backupField in backupCategory.fields {
+                guard restoredFieldIDs.insert(backupField.id).inserted else { continue }
+                let field: FieldDefinitionModel
+                if let existing = preferredCopy(fieldsByID[backupField.id] ?? [], stamp: \.restoreStamp, score: { fieldScore($0) }) {
+                    field = existing
+                } else {
+                    field = FieldDefinitionModel(name: backupField.name, type: .text, orderIndex: backupField.orderIndex)
+                    field.id = backupField.id
+                    context.insert(field)
+                }
+                field.name = backupField.name
+                field.typeRaw = (FieldType(rawValue: backupField.typeRaw) ?? .text).rawValue
+                field.customTypeName = backupField.customTypeName
+                field.standardKeyRaw = backupField.standardKeyRaw.flatMap { StandardFieldKey(rawValue: $0) }?.rawValue
+                field.isStandard = backupField.isStandard
+                field.isRequired = backupField.isRequired
+                field.orderIndex = backupField.orderIndex
+                field.restoreStamp = stamp
+                field.category = category
+                kept.insert(field.persistentModelID)
+                restoredFields.append(field)
+            }
+            category.fields = restoredFields
+        }
+
+        var restoredEntryIDs = Set<UUID>()
+        for backupEntry in payload.entries {
+            guard restoredEntryIDs.insert(backupEntry.id).inserted else { continue }
+            let entry: HistoryEntryModel
+            if let existing = preferredCopy(entriesByID[backupEntry.id] ?? [], stamp: \.restoreStamp, score: { entryScore($0) }) {
+                entry = existing
+            } else {
+                entry = HistoryEntryModel()
+                entry.id = backupEntry.id
+                context.insert(entry)
+            }
+            entry.dateUnknown = backupEntry.dateUnknown
+            entry.isOngoing = backupEntry.isOngoing
+            entry.startDate = backupEntry.startDate
+            entry.endDate = backupEntry.endDate
+            entry.url = backupEntry.url
+            entry.comment = backupEntry.comment
+            entry.tags = backupEntry.tags
+            entry.photos = backupEntry.photos
+            entry.isActive = backupEntry.isActive
+            entry.customValuesData = backupEntry.customValuesData
+            entry.customValuesByNameData = backupEntry.customValuesByNameData
+            entry.photosData = backupEntry.photosData
+            entry.categoryNameSnapshot = backupEntry.categoryNameSnapshot
+            entry.categoryDefaultKeySnapshot = backupEntry.categoryDefaultKeySnapshot
+            entry.restoreStamp = stamp
+
+            if let categoryID = backupEntry.categoryID, let category = categoryMap[categoryID] {
+                entry.category = category
+            } else if let key = backupEntry.categoryDefaultKeySnapshot,
+                      let category = categoryMap.values.first(where: { $0.defaultKey == key }) {
+                entry.category = category
+            } else if !backupEntry.categoryNameSnapshot.isEmpty,
+                      let category = categoryMap.values.first(where: { $0.name == backupEntry.categoryNameSnapshot }) {
+                entry.category = category
+            } else {
+                entry.category = nil
+            }
+            kept.insert(entry.persistentModelID)
+        }
+
+        // Remove in-scope records that are not part of the backup, plus extra copies of restored ids.
+        for entry in scopedEntries where !kept.contains(entry.persistentModelID) {
+            context.delete(entry)
+        }
+        for field in scopedFields where !kept.contains(field.persistentModelID) {
+            context.delete(field)
+        }
+        for category in scopedCategories where !kept.contains(category.persistentModelID) {
+            context.delete(category)
+        }
+
+        try context.save()
+    }
+
+    // MARK: Duplicate cleanup
+
+    /// Removes records that share the same `id`.
+    /// - Parameter resolveTies: When `false` (automatic mode) groups whose newest copies have the
+    ///   same `restoreStamp` are left untouched, because another device could pick a different copy.
+    ///   Pass `true` only from an explicit user action on one device; it also removes entries whose
+    ///   contents are completely identical.
+    /// - Returns: The number of removed records.
+    @discardableResult
+    static func removeDuplicates(in context: ModelContext, resolveTies: Bool) throws -> Int {
+        var removed = 0
+
+        // 1) Categories. Entries of removed copies move to the kept copy; fields cascade-delete.
+        let categories = try context.fetch(FetchDescriptor<CategoryModel>())
+        for group in Dictionary(grouping: categories, by: \.id).values where group.count > 1 {
+            guard let keep = keeper(of: group, stamp: \.restoreStamp, score: { categoryScore($0) }, resolveTies: resolveTies) else { continue }
+            for item in group where item.persistentModelID != keep.persistentModelID {
+                for entry in item.entries ?? [] {
+                    entry.category = keep
+                }
+                context.delete(item)
+                removed += 1
+            }
+        }
+        if removed > 0 { try context.save() }
+
+        // 2) Fields.
+        var fieldRemoved = 0
+        let fields = try context.fetch(FetchDescriptor<FieldDefinitionModel>())
+        for group in Dictionary(grouping: fields, by: \.id).values where group.count > 1 {
+            guard let keep = keeper(of: group, stamp: \.restoreStamp, score: { fieldScore($0) }, resolveTies: resolveTies) else { continue }
+            for item in group where item.persistentModelID != keep.persistentModelID {
+                context.delete(item)
+                fieldRemoved += 1
+            }
+        }
+        if fieldRemoved > 0 { try context.save() }
+        removed += fieldRemoved
+
+        // 3) Entries.
+        var entryRemoved = 0
+        var entries = try context.fetch(FetchDescriptor<HistoryEntryModel>())
+        var deletedEntries = Set<PersistentIdentifier>()
+        for group in Dictionary(grouping: entries, by: \.id).values where group.count > 1 {
+            guard let keep = keeper(of: group, stamp: \.restoreStamp, score: { entryScore($0) }, resolveTies: resolveTies) else { continue }
+            for item in group where item.persistentModelID != keep.persistentModelID {
+                context.delete(item)
+                deletedEntries.insert(item.persistentModelID)
+                entryRemoved += 1
+            }
+        }
+
+        // 4) Manual mode only: entries that were duplicated and later given new ids
+        //    ("ID重複を修正") still have identical contents.
+        if resolveTies {
+            entries = entries.filter { !deletedEntries.contains($0.persistentModelID) }
+            for group in Dictionary(grouping: entries, by: { entryFingerprint($0) }).values where group.count > 1 {
+                guard let keep = keeper(of: group, stamp: \.restoreStamp, score: { entryScore($0) }, resolveTies: true) else { continue }
+                for item in group where item.persistentModelID != keep.persistentModelID {
+                    context.delete(item)
+                    entryRemoved += 1
+                }
+            }
+        }
+        if entryRemoved > 0 { try context.save() }
+        removed += entryRemoved
+
+        return removed
+    }
+
+    // MARK: Helpers
+
+    private static func categoryScore(_ category: CategoryModel) -> Int {
+        (category.entries?.count ?? 0) + (category.fields?.count ?? 0)
+    }
+
+    private static func fieldScore(_ field: FieldDefinitionModel) -> Int {
+        field.category == nil ? 0 : 1
+    }
+
+    private static func entryScore(_ entry: HistoryEntryModel) -> Int {
+        (entry.category == nil ? 0 : 1_000_000_000)
+            + entry.photosData.count + entry.customValuesByNameData.count + entry.customValuesData.count
+    }
+
+    private static func entryFingerprint(_ entry: HistoryEntryModel) -> String {
+        [
+            entry.category?.id.uuidString ?? "",
+            entry.categoryNameSnapshot,
+            entry.categoryDefaultKeySnapshot ?? "",
+            entry.dateUnknown ? "1" : "0",
+            entry.isOngoing ? "1" : "0",
+            entry.isActive ? "1" : "0",
+            String(entry.startDate.timeIntervalSince1970),
+            String(entry.endDate.timeIntervalSince1970),
+            entry.url,
+            entry.comment,
+            entry.tags,
+            entry.photos,
+            entry.customValuesByNameData.base64EncodedString(),
+            entry.customValuesData.base64EncodedString(),
+            entry.photosData.base64EncodedString()
+        ].joined(separator: "|")
+    }
+
+    /// The copy a restore should update: newest stamp first, then the richest copy.
+    private static func preferredCopy<T>(_ items: [T], stamp: (T) -> Date?, score: (T) -> Int) -> T? {
+        items.max { lhs, rhs in
+            let left = stamp(lhs) ?? .distantPast
+            let right = stamp(rhs) ?? .distantPast
+            if left != right { return left < right }
+            return score(lhs) < score(rhs)
+        }
+    }
+
+    /// The copy to keep when removing duplicates, or `nil` if the choice is not deterministic
+    /// across devices and ties must not be resolved.
+    private static func keeper<T>(of items: [T], stamp: (T) -> Date?, score: (T) -> Int, resolveTies: Bool) -> T? {
+        let sorted = items.sorted { lhs, rhs in
+            let left = stamp(lhs) ?? .distantPast
+            let right = stamp(rhs) ?? .distantPast
+            if left != right { return left > right }
+            return score(lhs) > score(rhs)
+        }
+        guard let first = sorted.first else { return nil }
+        if !resolveTies, sorted.count > 1, stamp(sorted[0]) == stamp(sorted[1]) {
+            return nil
+        }
+        return first
+    }
+}
+
+/// One-time move of existing photos out of the SQLite file into external storage.
+///
+/// Entries are processed in small batches, each in its own `ModelContext`, so photo data
+/// is released from memory after every save. Already-moved entries are skipped, so the
+/// operation can be interrupted and run again safely.
+enum PhotoStorageMigration {
+    static let batchSize = 10
+
+    /// - Returns: The number of entries whose photos were rewritten.
+    @MainActor
+    static func run(container: ModelContainer, progress: (_ done: Int, _ total: Int) -> Void) async throws -> Int {
+        let ids = try ModelContext(container).fetchIdentifiers(FetchDescriptor<HistoryEntryModel>())
+        var moved = 0
+        var index = 0
+        progress(0, ids.count)
+
+        while index < ids.count {
+            let batch = ids[index..<min(index + batchSize, ids.count)]
+            let context = ModelContext(container)
+            context.autosaveEnabled = false
+            for id in batch {
+                guard let entry = context.model(for: id) as? HistoryEntryModel else { continue }
+                if entry.externalizePhotosIfNeeded() {
+                    moved += 1
+                }
+            }
+            if context.hasChanges {
+                try context.save()
+            }
+            index += batch.count
+            progress(index, ids.count)
+            // Let the UI update and keep the main thread responsive.
+            await Task.yield()
+        }
+        return moved
+    }
+}
+
+/// Watches the CloudKit mirroring events that SwiftData's underlying
+/// `NSPersistentCloudKitContainer` posts, so the app can hold off automatic local
+/// repairs (default-category seeding, field repair, auto backup, duplicate cleanup)
+/// until the initial iCloud import has finished.
+///
+/// Without this, a device that starts with an empty store creates default categories
+/// and default fields with new ids while the real ones are still downloading. Those
+/// records are uploaded to iCloud and show up as duplicates on every device.
+@MainActor
+final class CloudSyncMonitor {
+    static let shared = CloudSyncMonitor()
+
+    /// If no import has started within this time (iCloud off, offline, setup failure),
+    /// local repairs are allowed so a first-time user still gets default categories.
+    /// On a fresh install CloudKit setup can take well over a minute before the first
+    /// import starts, so this is deliberately long.
+    private static let noImportTimeout: TimeInterval = 300
+    /// Upper bound for waiting on an import that keeps failing.
+    private static let failedImportTimeout: TimeInterval = 180
+    /// Upper bound for waiting on the first import when CloudKit setup succeeded.
+    private static let setupSucceededImportTimeout: TimeInterval = 30 * 60
+
+    private let launchDate = Date()
+    private var observer: NSObjectProtocol?
+    private(set) var didFinishInitialImport = false
+    private(set) var isImporting = false
+    private var didStartImport = false
+    private var didLogReady = false
+    /// Set when any CloudKit event (setup/import/export) has been observed. Used only for logging.
+    var didSeeAnyEvent = false
+    /// Set when the CloudKit `setup` event finished successfully (iCloud reachable).
+    var didSetupSucceed = false
+
+    private init() {}
+
+    /// Call before the model container is created so no early event is missed.
+    func start() {
+        guard observer == nil else { return }
+        observer = NotificationCenter.default.addObserver(
+            forName: NSPersistentCloudKitContainer.eventChangedNotification,
+            object: nil,
+            queue: .main
+        ) { notification in
+            guard let event = notification.userInfo?[NSPersistentCloudKitContainer.eventNotificationUserInfoKey]
+                    as? NSPersistentCloudKitContainer.Event else { return }
+            let typeName: String
+            switch event.type {
+            case .setup: typeName = "setup"
+            case .import: typeName = "import"
+            case .export: typeName = "export"
+            @unknown default: typeName = "unknown"
+            }
+            let finished = event.endDate != nil
+            let succeeded = event.succeeded
+            let errorText = event.error?.localizedDescription
+            print("MyHistoryCloudSync: event=\(typeName) finished=\(finished) succeeded=\(succeeded) error=\(errorText ?? "-")")
+            MainActor.assumeIsolated {
+                CloudSyncMonitor.shared.didSeeAnyEvent = true
+                if event.type == .setup && finished && succeeded {
+                    CloudSyncMonitor.shared.didSetupSucceed = true
+                }
+                if event.type == .import {
+                    CloudSyncMonitor.shared.handleImportEvent(finished: finished, succeeded: succeeded, errorText: errorText)
+                }
+            }
+        }
+    }
+
+    private func handleImportEvent(finished: Bool, succeeded: Bool, errorText: String?) {
+        didStartImport = true
+        isImporting = !finished
+        guard finished else { return }
+        if succeeded {
+            if !didFinishInitialImport {
+                AuditLogStore.append("CloudSync initial import finished")
+                print("MyHistoryCloudSync: initial import finished")
+            }
+            didFinishInitialImport = true
+        } else {
+            print("MyHistoryCloudSync: import failed \(errorText ?? "")")
+        }
+    }
+
+    /// `true` when it is safe to create or repair data locally.
+    var isReadyForLocalRepairs: Bool {
+        let ready = computeReady()
+        if ready && !didLogReady {
+            didLogReady = true
+            print("MyHistoryCloudSync: local repairs enabled (importFinished=\(didFinishInitialImport) sawAnyEvent=\(didSeeAnyEvent))")
+        }
+        return ready
+    }
+
+    private func computeReady() -> Bool {
+        if isImporting { return false }
+        if didFinishInitialImport { return true }
+        // No iCloud account: nothing will ever be imported.
+        if FileManager.default.ubiquityIdentityToken == nil { return true }
+        let elapsed = Date().timeIntervalSince(launchDate)
+        if didStartImport { return elapsed > Self.failedImportTimeout }
+        // CloudKit is set up and working, so an import will come; it can be delayed for
+        // many minutes. Creating defaults now would upload duplicates, so wait much longer.
+        if didSetupSucceed { return elapsed > Self.setupSucceededImportTimeout }
+        return elapsed > Self.noImportTimeout
+    }
+}
+
 enum AuditLogStore {
     private static let folderName = "MyHistoryLogs"
     private static let fileName = "default-category-audit.log"
@@ -1255,5 +1718,287 @@ enum AuditLogStore {
             return nil
         }
         return text
+    }
+}
+
+
+// MARK: - Data contract
+//
+// The world-event stock is collected and reviewed on the web admin (see `web/`), and only
+// published events are exported to a JSON file on GitHub Releases. The app downloads that
+// file, caches it locally and overlays the events on the timeline. Nothing is written to
+// SwiftData / CloudKit, so this feature needs no CloudKit schema change.
+
+/// A genre ("大カテゴリー") of world events. Keys must match `web/lib/genres.ts`.
+struct WorldEventGenre: Codable, Hashable, Identifiable {
+    var key: String
+    var name: String
+    var colorHex: String?
+
+    var id: String { key }
+
+    var color: Color {
+        colorHex.flatMap { Color(hex: $0) } ?? WorldEventGenre.fallbackColor(for: key)
+    }
+
+    /// Built-in list used until the first download succeeds, and to order genres.
+    static let builtIn: [WorldEventGenre] = [
+        WorldEventGenre(key: "top", name: "トップニュース", colorHex: "#E53935"),
+        WorldEventGenre(key: "politics_economy", name: "政治・経済", colorHex: "#3949AB"),
+        WorldEventGenre(key: "conflict", name: "紛争・戦争", colorHex: "#6D4C41"),
+        WorldEventGenre(key: "incident", name: "事件", colorHex: "#546E7A"),
+        WorldEventGenre(key: "sports", name: "スポーツ", colorHex: "#43A047"),
+        WorldEventGenre(key: "literature", name: "文化・文学・小説", colorHex: "#8E24AA"),
+        WorldEventGenre(key: "movie", name: "文化・映画", colorHex: "#D81B60"),
+        WorldEventGenre(key: "music_western", name: "文化・洋楽", colorHex: "#F4511E"),
+        WorldEventGenre(key: "music_japanese", name: "文化・邦楽", colorHex: "#FB8C00"),
+        WorldEventGenre(key: "entertainment", name: "文化・芸能", colorHex: "#EC407A"),
+        WorldEventGenre(key: "science_tech", name: "科学技術・テクノロジー", colorHex: "#1E88E5"),
+        WorldEventGenre(key: "invention", name: "発明・発見", colorHex: "#00ACC1"),
+        WorldEventGenre(key: "new_product", name: "新製品", colorHex: "#00897B"),
+        WorldEventGenre(key: "car", name: "車", colorHex: "#5E35B1"),
+        WorldEventGenre(key: "infrastructure", name: "インフラ", colorHex: "#757575"),
+        WorldEventGenre(key: "human_first", name: "人類初", colorHex: "#FDD835")
+    ]
+
+    static func fallbackColor(for key: String) -> Color {
+        builtIn.first(where: { $0.key == key })?.colorHex.flatMap { Color(hex: $0) } ?? .purple
+    }
+}
+
+/// 国内 / 海外.
+enum WorldEventScope: String, Codable, CaseIterable, Identifiable {
+    case domestic
+    case international
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .domestic: return "国内"
+        case .international: return "海外"
+        }
+    }
+}
+
+struct WorldEventTags: Codable, Hashable {
+    var people: [String] = []
+    var regions: [String] = []
+    var countries: [String] = []
+    var cities: [String] = []
+    var keywords: [String] = []
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        people = try container.decodeIfPresent([String].self, forKey: .people) ?? []
+        regions = try container.decodeIfPresent([String].self, forKey: .regions) ?? []
+        countries = try container.decodeIfPresent([String].self, forKey: .countries) ?? []
+        cities = try container.decodeIfPresent([String].self, forKey: .cities) ?? []
+        keywords = try container.decodeIfPresent([String].self, forKey: .keywords) ?? []
+    }
+
+    var all: [String] { people + regions + countries + cities + keywords }
+}
+
+struct WorldEvent: Codable, Hashable, Identifiable {
+    var id: String
+    var year: Int
+    var month: Int?
+    var day: Int?
+    var scope: WorldEventScope
+    var genres: [String]
+    var title: String
+    var summary: String
+    var sourceUrls: [String]
+    var tags: WorldEventTags
+
+    private enum CodingKeys: String, CodingKey {
+        case id, year, month, day, scope, genres, title, summary, sourceUrls, tags
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        year = try container.decode(Int.self, forKey: .year)
+        month = try container.decodeIfPresent(Int.self, forKey: .month)
+        day = try container.decodeIfPresent(Int.self, forKey: .day)
+        let rawScope = try container.decodeIfPresent(String.self, forKey: .scope) ?? ""
+        scope = WorldEventScope(rawValue: rawScope) ?? .international
+        genres = try container.decodeIfPresent([String].self, forKey: .genres) ?? []
+        title = try container.decode(String.self, forKey: .title)
+        summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        sourceUrls = try container.decodeIfPresent([String].self, forKey: .sourceUrls) ?? []
+        tags = try container.decodeIfPresent(WorldEventTags.self, forKey: .tags) ?? WorldEventTags()
+    }
+
+    /// "1964年10月10日" / "1964年10月" / "1964年".
+    var dateText: String {
+        var text = "\(year)年"
+        if let month {
+            text += "\(month)月"
+            if let day { text += "\(day)日" }
+        }
+        return text
+    }
+
+    /// Sort key inside a year: unknown month/day sort first.
+    var sortKey: Int { year * 10_000 + (month ?? 0) * 100 + (day ?? 0) }
+
+    func matches(keyword: String) -> Bool {
+        guard !keyword.isEmpty else { return true }
+        let haystack = ([title, summary] + tags.all).joined(separator: " ").lowercased()
+        return haystack.contains(keyword)
+    }
+}
+
+struct WorldEventStockFile: Codable {
+    var schemaVersion: Int
+    var generatedAt: Date?
+    var genres: [WorldEventGenre]?
+    var events: [WorldEvent]
+}
+
+// MARK: - Store
+
+/// Downloads, caches and serves the published world-event stock.
+@MainActor
+@Observable
+final class WorldEventStockStore {
+    static let shared = WorldEventStockStore()
+
+    /// Fixed release tag (a pre-release) so app releases never replace it. See `web/lib/publish.ts`.
+    static let remoteURL = URL(string: "https://github.com/maoyabu/myhistory/releases/download/world-event-stock/MyHistory-WorldEventStock.json")!
+    /// Automatic refresh interval. Manual refresh is always allowed.
+    private static let refreshInterval: TimeInterval = 12 * 60 * 60
+
+    private(set) var events: [WorldEvent] = []
+    private(set) var genres: [WorldEventGenre] = WorldEventGenre.builtIn
+    private(set) var generatedAt: Date?
+    private(set) var lastFetchedAt: Date?
+    private(set) var isLoading = false
+    private(set) var lastErrorMessage: String?
+
+    /// Events grouped by year for fast timeline lookups.
+    private(set) var eventsByYear: [Int: [WorldEvent]] = [:]
+
+    private init() {
+        loadCache()
+    }
+
+    func genre(for key: String) -> WorldEventGenre {
+        genres.first(where: { $0.key == key })
+            ?? WorldEventGenre(key: key, name: key, colorHex: nil)
+    }
+
+    func refreshIfNeeded() async {
+        if let lastFetchedAt, Date().timeIntervalSince(lastFetchedAt) < Self.refreshInterval, !events.isEmpty {
+            return
+        }
+        await refresh()
+    }
+
+    /// - Returns: `true` on success.
+    @discardableResult
+    func refresh() async -> Bool {
+        guard !isLoading else { return false }
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            var request = URLRequest(url: Self.remoteURL)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            let file = try Self.decode(data)
+            apply(file)
+            lastFetchedAt = Date()
+            lastErrorMessage = nil
+            saveCache(data)
+            return true
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            print("WorldEventStock: refresh failed \(error)")
+            return false
+        }
+    }
+
+    private func apply(_ file: WorldEventStockFile) {
+        events = file.events
+        if let remoteGenres = file.genres, !remoteGenres.isEmpty {
+            genres = remoteGenres
+        }
+        generatedAt = file.generatedAt
+        eventsByYear = Dictionary(grouping: file.events, by: \.year)
+    }
+
+    private static func decode(_ data: Data) throws -> WorldEventStockFile {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(WorldEventStockFile.self, from: data)
+    }
+
+    // MARK: Cache
+
+    private static func cacheURL() -> URL? {
+        guard let base = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ) else { return nil }
+        let folder = base.appendingPathComponent("MyHistoryWorldEvents", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder.appendingPathComponent("stock.json")
+    }
+
+    private func loadCache() {
+        guard let url = Self.cacheURL(),
+              let data = try? Data(contentsOf: url),
+              let file = try? Self.decode(data) else { return }
+        apply(file)
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        lastFetchedAt = attributes?[.modificationDate] as? Date
+    }
+
+    private func saveCache(_ data: Data) {
+        guard let url = Self.cacheURL() else { return }
+        try? data.write(to: url, options: [.atomic])
+    }
+}
+
+// MARK: - Display filter
+
+/// User's choice of which world events to show on the timeline. Stored in UserDefaults.
+struct WorldEventFilter: Equatable {
+    var isVisible: Bool
+    var scopes: Set<WorldEventScope>
+    /// Selected genre keys. Empty means "no genre selected" (nothing is shown).
+    var genreKeys: Set<String>
+
+    func includes(_ event: WorldEvent) -> Bool {
+        guard isVisible, scopes.contains(event.scope) else { return false }
+        return event.genres.contains(where: { genreKeys.contains($0) })
+    }
+}
+
+/// `@AppStorage`-backed storage for `WorldEventFilter`.
+enum WorldEventFilterStorage {
+    static let visibleKey = "worldEventFilter.visible"
+    static let scopesKey = "worldEventFilter.scopes"
+    static let genresKey = "worldEventFilter.genres"
+
+    /// Default: show top news only, both domestic and international.
+    static let defaultScopes = "domestic,international"
+    static let defaultGenres = "top"
+
+    static func decode(_ raw: String) -> Set<String> {
+        Set(raw.split(separator: ",").map(String.init).filter { !$0.isEmpty })
+    }
+
+    static func encode(_ values: Set<String>) -> String {
+        values.sorted().joined(separator: ",")
     }
 }

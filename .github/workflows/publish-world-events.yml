@@ -1,0 +1,47 @@
+name: Publish world events
+
+# Exports the published events from Supabase and uploads them to the
+# `world-event-stock` release, where the app downloads them.
+
+on:
+  schedule:
+    - cron: "30 20 * * *" # 05:30 JST daily
+  workflow_dispatch:
+
+concurrency:
+  group: publish-world-events
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    env:
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      GH_TOKEN: ${{ github.token }}
+      TAG: world-event-stock
+      FILE: MyHistory-WorldEventStock.json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run publish-stock -- "$FILE"
+      - name: Upload to release
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            # Pre-release so it never becomes the "latest" app release.
+            gh release create "$TAG" --prerelease --title "World event stock" \
+              --notes "じぶん年表の「世の中の動き」データ（自動更新）"
+          fi
+          gh release upload "$TAG" "$FILE" --clobber
