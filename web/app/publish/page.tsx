@@ -26,7 +26,7 @@ export default async function PublishPage({
       <div className="card">
         <p style={{ marginTop: 0 }}>
           状態が「公開」の出来事 <strong>{count ?? 0}件</strong> を JSON にまとめ、GitHub Releases（タグ <code>{STOCK_RELEASE_TAG}</code>）にアップロードします。
-          アプリは起動時（12時間ごと）または「最新の出来事を取得」で読み込みます。
+          アプリは年表を開くたび（アプリに戻ったときも）に最新の内容を読み込みます。
         </p>
         <p className="muted">
           配信先: https://github.com/{repo}/releases/download/{STOCK_RELEASE_TAG}/{STOCK_FILE_NAME}

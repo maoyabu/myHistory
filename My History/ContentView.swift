@@ -1830,6 +1830,7 @@ private struct HistoryListView: View {
 
 private struct TimelineView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
 #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 #endif
@@ -2075,7 +2076,13 @@ private struct TimelineView: View {
             resetVisibleEntryCount()
         }
         .task {
+            // Fetch the latest world events each time the timeline is shown.
             await worldEventStore.refreshIfNeeded()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            // Also when returning to the app with the timeline open.
+            guard newPhase == .active else { return }
+            Task { await worldEventStore.refreshIfNeeded() }
         }
         .onChange(of: selectedCategoryID) { _, _ in
             resetVisibleEntryCount()

@@ -1870,8 +1870,10 @@ final class WorldEventStockStore {
 
     /// Fixed release tag (a pre-release) so app releases never replace it. See `web/lib/publish.ts`.
     static let remoteURL = URL(string: "https://github.com/maoyabu/myhistory/releases/download/world-event-stock/MyHistory-WorldEventStock.json")!
-    /// Automatic refresh interval. Manual refresh is always allowed.
-    private static let refreshInterval: TimeInterval = 12 * 60 * 60
+    /// The stock is fetched every time the timeline is shown; this only stops re-downloading when
+    /// the user switches screens back and forth. Manual refresh is always allowed. The local cache
+    /// is kept only as an offline fallback.
+    private static let refreshInterval: TimeInterval = 60
 
     private(set) var events: [WorldEvent] = []
     private(set) var genres: [WorldEventGenre] = WorldEventGenre.builtIn
@@ -1913,10 +1915,14 @@ final class WorldEventStockStore {
                 throw URLError(.badServerResponse)
             }
             let file = try Self.decode(data)
-            apply(file)
+            // Skip re-applying an unchanged stock so the timeline is not redrawn on every display.
+            let unchanged = file.generatedAt == generatedAt && file.events.count == events.count && !events.isEmpty
+            if !unchanged {
+                apply(file)
+                saveCache(data)
+            }
             lastFetchedAt = Date()
             lastErrorMessage = nil
-            saveCache(data)
             return true
         } catch {
             lastErrorMessage = error.localizedDescription
