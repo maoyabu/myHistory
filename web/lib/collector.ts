@@ -3,6 +3,7 @@ import { z } from "zod";
 import { assertBudgetForRun } from "./budget";
 import { db, fetchAll, isSameTitle, type CollectionRunRow, type WorldEventInsert } from "./db";
 import { GENRES, GENRE_KEYS, genreName, scopeName, type GenreKey, type ScopeKey } from "./genres";
+import { completeJobIfDone } from "./jobs";
 import { getSettings, type CollectorSettings } from "./settings";
 
 // Collects world events for one (year, genre, scope) target with Claude + web search and
@@ -15,8 +16,17 @@ const MAX_TURNS = 6;
 
 export type CollectTarget = {
   year: number;
+  /** Main genre (for a 収集指示: the job's first genre). */
   genre: GenreKey;
   scope: ScopeKey;
+  /** Set when the run is part of a 収集指示 (collection_jobs): the instruction replaces the genre. */
+  job?: {
+    id: string;
+    title: string;
+    instruction: string;
+    genres: GenreKey[];
+    maxEvents: number;
+  };
 };
 
 export type CollectResult = {
@@ -104,6 +114,7 @@ function systemPrompt(): string {
 - 信頼できる情報源（公的機関、主要報道機関、百科事典、公式サイト）を優先してください。
 - 出来事は指定された年に実際に起きたもの（発売・公開・開業などはその日付が指定年）に限ります。
 - 重要度の高い順に並べてください。数を埋めるために小さな出来事を入れる必要はありません。
+- 「調査の指示」が与えられた場合は、ジャンルの代わりにその指示に従って対象を選んでください（例: ヒットチャートの上位曲なら、その年のチャートを調べ、1曲を1件の出来事として順位の高い順に）。
 - 「既に登録済みの出来事」と同じ出来事は提出しないでください。
 
 各項目の書き方:
@@ -120,6 +131,10 @@ ${genreList}
 
 function userPrompt(target: CollectTarget, existingTitles: string[], maxEvents: number): string {
   const genre = GENRES.find((g) => g.key === target.genre)!;
+  const subject = target.job
+    ? `- 調査の指示: ${target.job.instruction}
+- ジャンル（genres の先頭に入れる）: ${target.job.genres.map((key) => GENRES.find((g) => g.key === key)?.name ?? key).join("、")}`
+    : `- ジャンル: ${genre.name}（${genre.hint}）`;
   const scopeText =
     target.scope === "domestic"
       ? "国内（日本国内で起きた出来事、または日本で大きな話題になった日本の出来事）"
@@ -130,7 +145,7 @@ function userPrompt(target: CollectTarget, existingTitles: string[], maxEvents: 
   return `調査対象:
 - 年: ${target.year}年
 - 地域: ${scopeText}
-- ジャンル: ${genre.name}（${genre.hint}）
+${subject}
 - 件数: 最大${maxEvents}件
 
 既に登録済みの出来事（${target.year}年・${scopeName(target.scope)}）:
@@ -186,7 +201,14 @@ export async function collectEvents(
 
   const { data: run, error: runError } = await supabase
     .from("collection_runs")
-    .insert({ year: target.year, genre: target.genre, scope: target.scope, trigger, model: settings.model })
+    .insert({
+      year: target.year,
+      genre: target.genre,
+      scope: target.scope,
+      trigger,
+      model: settings.model,
+      ...(target.job ? { job_id: target.job.id } : {}),
+    })
     .select()
     .single<CollectionRunRow>();
   if (runError || !run) throw new Error(`collection_runs insert failed: ${runError?.message}`);
@@ -202,13 +224,14 @@ export async function collectEvents(
     );
     const existingTitles = existing.map((e) => e.title);
 
-    const events = await askClaude(target, existingTitles, settings, usage);
+    const maxEvents = target.job?.maxEvents ?? settings.maxEventsPerRun;
+    const events = await askClaude(target, existingTitles, settings, maxEvents, usage);
 
     const skippedReasons: string[] = [];
     const accepted: WorldEventInsert[] = [];
     const knownTitles = [...existingTitles];
 
-    for (const event of events.slice(0, settings.maxEventsPerRun)) {
+    for (const event of events.slice(0, maxEvents)) {
       const reason = rejectReason(event, target, knownTitles, usage.seenUrls);
       if (reason) {
         skippedReasons.push(`${event.title}: ${reason}`);
@@ -217,7 +240,12 @@ export async function collectEvents(
       const sources = event.source_urls
         .map(normalizeUrl)
         .filter((u): u is string => !!u && usage.seenUrls.has(u));
-      const genres = [...new Set([target.genre, ...event.genres.filter((g) => (GENRE_KEYS as string[]).includes(g))])];
+      const genres = [
+        ...new Set([
+          ...(target.job?.genres ?? [target.genre]),
+          ...event.genres.filter((g) => (GENRE_KEYS as string[]).includes(g)),
+        ]),
+      ];
       accepted.push({
         year: target.year,
         month: event.month,
@@ -266,6 +294,7 @@ export async function collectEvents(
       // The cache columns were added later (schema.sql); still record the run without them.
       await supabase.from("collection_runs").update(result).eq("id", run.id);
     }
+    if (target.job) await completeJobIfDone(target.job.id);
 
     return { runId: run.id, inserted: accepted.length, skipped: skippedReasons.length, skippedReasons };
   } catch (error) {
@@ -334,6 +363,7 @@ async function askClaude(
   target: CollectTarget,
   existingTitles: string[],
   settings: CollectorSettings,
+  maxEvents: number,
   usage: Usage,
 ): Promise<SubmittedEvent[]> {
   const client = new Anthropic();
@@ -353,7 +383,7 @@ async function askClaude(
   ];
 
   const messages: Anthropic.Beta.Messages.BetaMessageParam[] = [
-    { role: "user", content: userPrompt(target, existingTitles, settings.maxEventsPerRun) },
+    { role: "user", content: userPrompt(target, existingTitles, maxEvents) },
   ];
   let reminded = false;
 
@@ -413,5 +443,5 @@ async function askClaude(
 }
 
 export function describeTarget(t: CollectTarget): string {
-  return `${t.year}年 ${scopeName(t.scope)} ${genreName(t.genre)}`;
+  return `${t.year}年 ${scopeName(t.scope)} ${t.job ? `指示「${t.job.title}」` : genreName(t.genre)}`;
 }

@@ -47,6 +47,8 @@ export type CollectionRunRow = {
   error: string | null;
   started_at: string;
   finished_at: string | null;
+  /** Set for runs made for a 収集指示 (collection_jobs). */
+  job_id?: string | null;
 };
 
 let client: SupabaseClient | null = null;

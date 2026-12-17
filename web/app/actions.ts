@@ -7,6 +7,7 @@ import { collectEvents, describeTarget, type CollectTarget } from "@/lib/collect
 import { db } from "@/lib/db";
 import { GENRE_KEYS, isGenreKey, isScopeKey, isStatusKey, SCOPES, type GenreKey, type ScopeKey } from "@/lib/genres";
 import { canDispatch, dispatchWorkflow } from "@/lib/github";
+import { getJob, getJobProgress, jobTarget, parseJobInput } from "@/lib/jobs";
 import { getSettings, isModelKey, saveCreditBalance, saveSettings } from "@/lib/settings";
 
 const COLLECT_WORKFLOW = "collect-world-events.yml";
@@ -266,6 +267,88 @@ export async function saveCreditBalanceAction(formData: FormData) {
   }
   revalidatePath("/", "layout");
   redirect("/settings?message=credit");
+}
+
+// ---- 収集指示 (collection jobs) ----
+
+function jobFormValues(formData: FormData) {
+  const text = (key: string) => String(formData.get(key) ?? "");
+  return {
+    title: text("title"),
+    instruction: text("instruction"),
+    fromYear: text("fromYear"),
+    toYear: text("toYear"),
+    scopes: formData.getAll("scopes").map(String),
+    genres: formData.getAll("genres").map(String),
+    maxEvents: text("maxEvents"),
+  };
+}
+
+function jobsRedirect(kind: "message" | "error", text: string): never {
+  redirect(`/jobs?${kind}=${encodeURIComponent(text)}`);
+}
+
+export async function createJob(formData: FormData) {
+  let message: string;
+  try {
+    const input = parseJobInput(jobFormValues(formData));
+    const { error } = await db().from("collection_jobs").insert({ ...input, status: "active" });
+    if (error) {
+      throw new Error(
+        error.message.includes("collection_jobs")
+          ? "収集指示のテーブルがありません。SQL Editor で最新の supabase/schema.sql を実行してください。"
+          : error.message,
+      );
+    }
+    message = `収集指示「${input.title}」を登録しました。毎日の定期収集で、新しい年から順に実行されます。`;
+  } catch (error) {
+    jobsRedirect("error", error instanceof Error ? error.message : String(error));
+  }
+  revalidatePath("/jobs");
+  jobsRedirect("message", message);
+}
+
+export async function setJobStatus(formData: FormData) {
+  const id = String(formData.get("id") ?? "");
+  const status = String(formData.get("status") ?? "");
+  if (status !== "active" && status !== "paused") jobsRedirect("error", "不正な操作です。");
+  const { error } = await db()
+    .from("collection_jobs")
+    .update({ status, updated_at: new Date().toISOString() })
+    .eq("id", id)
+    .neq("status", "completed");
+  if (error) jobsRedirect("error", error.message);
+  revalidatePath("/jobs");
+  jobsRedirect("message", status === "paused" ? "一時停止しました。" : "再開しました。");
+}
+
+export async function deleteJob(formData: FormData) {
+  const id = String(formData.get("id") ?? "");
+  // Collected events stay; their runs keep the history (job_id is set to null).
+  const { error } = await db().from("collection_jobs").delete().eq("id", id);
+  if (error) jobsRedirect("error", error.message);
+  revalidatePath("/jobs");
+  jobsRedirect("message", "収集指示を削除しました（集めた出来事は残っています）。");
+}
+
+/** Runs the next unit of a job now, inside the web server (to try an instruction before waiting a day). */
+export async function runJobOnce(formData: FormData) {
+  const job = await getJob(String(formData.get("id") ?? ""));
+  if (!job) jobsRedirect("error", "収集指示が見つかりません。");
+  const next = (await getJobProgress([job])).get(job.id)?.remaining[0];
+  if (!next) jobsRedirect("message", "この収集指示はすべて完了しています。");
+  const target = jobTarget(job, next.year, next.scope);
+  let message: string;
+  try {
+    const result = await collectEvents(target, "manual");
+    message = `${describeTarget(target)}: 追加 ${result.inserted}件 / スキップ ${result.skipped}件`;
+    if (result.skippedReasons.length) message += `\n${result.skippedReasons.map((r) => `- ${r}`).join("\n")}`;
+  } catch (error) {
+    jobsRedirect("error", `${describeTarget(target)}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  revalidatePath("/jobs");
+  revalidatePath("/");
+  jobsRedirect("message", message);
 }
 
 // ---- Publishing ----

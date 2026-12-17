@@ -52,6 +52,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
             <Link href="/">出来事一覧</Link>
             <Link href="/events/new">手動で追加</Link>
             <Link href="/collect">AI収集</Link>
+            <Link href="/jobs">収集指示</Link>
             <Link href="/settings">収集設定</Link>
             <Link href="/publish">アプリへ配信</Link>
           </nav>

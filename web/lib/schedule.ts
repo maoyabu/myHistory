@@ -12,14 +12,20 @@ export async function pickScheduledTargets(settings: CollectorSettings, count: n
   const currentYear = new Date().getFullYear();
   const toYear = Math.min(settings.toYear ?? currentYear, currentYear);
 
-  const runs = await fetchAll<{ year: number; genre: string; scope: string; started_at: string }>((from, to) =>
-    db()
-      .from("collection_runs")
-      .select("year, genre, scope, started_at")
-      .eq("status", "succeeded")
-      .gte("year", settings.fromYear)
-      .range(from, to),
-  );
+  type RunKey = { year: number; genre: string; scope: string; started_at: string };
+  const query = (excludeJobs: boolean) =>
+    fetchAll<RunKey>((from, to) => {
+      let q = db()
+        .from("collection_runs")
+        .select("year, genre, scope, started_at")
+        .eq("status", "succeeded")
+        .gte("year", settings.fromYear);
+      // Runs for a 収集指示 cover the instruction, not the genre, so they do not count here.
+      if (excludeJobs) q = q.is("job_id", null);
+      return q.range(from, to);
+    });
+  // Fall back when the job_id column has not been added yet (older schema).
+  const runs = await query(true).catch(() => query(false));
   const lastRun = new Map<string, number>();
   for (const run of runs) {
     const key = `${run.year}|${run.genre}|${run.scope}`;

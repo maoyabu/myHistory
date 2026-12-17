@@ -100,3 +100,30 @@ alter table collector_settings enable row level security;
 grant usage on schema public to service_role;
 grant select, insert, update, delete on table world_events, collection_runs, collector_settings to service_role;
 revoke all on table world_events, collection_runs, collector_settings from anon, authenticated;
+
+-- ---- 収集指示 (instruction-based collection jobs) ----
+-- A job is a free-text instruction ("1960〜2026年の年間ヒットチャート上位の曲") over a year range.
+-- It is split into one run per (year, scope) and worked through by the daily scheduled collection,
+-- newest year first, ahead of the regular genre sweep, until every unit has succeeded.
+create table if not exists collection_jobs (
+  id uuid primary key default gen_random_uuid(),
+  title text not null,
+  instruction text not null,
+  from_year int not null check (from_year between 1800 and 2100),
+  to_year int not null check (to_year between 1800 and 2100),
+  scopes text[] not null default '{domestic,international}',
+  -- Genres the found events are tagged with (first = main genre).
+  genres text[] not null,
+  max_events_per_year int not null default 10 check (max_events_per_year between 1 and 20),
+  status text not null default 'active' check (status in ('active', 'paused', 'completed')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  completed_at timestamptz,
+  check (from_year <= to_year)
+);
+alter table collection_runs add column if not exists job_id uuid references collection_jobs (id) on delete set null;
+create index if not exists collection_runs_job_idx on collection_runs (job_id, year, scope);
+
+alter table collection_jobs enable row level security;
+grant select, insert, update, delete on table collection_jobs to service_role;
+revoke all on table collection_jobs from anon, authenticated;

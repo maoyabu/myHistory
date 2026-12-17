@@ -2,7 +2,7 @@
 // Model, search count, range, runs per day and the monthly budget come from the 収集設定 page.
 // The monthly budget always wins: no run starts if it would exceed the budget.
 //
-//   Scheduled (targets and count chosen from the settings and the budget):
+//   Scheduled (targets and count chosen from the settings and the budget; active 収集指示 first):
 //     npm run collect -- --scheduled
 //   Manual (explicit targets, still limited by the budget):
 //     npm run collect -- --year 1985 [--to-year 1989] [--genre sports,movie | all] [--scope domestic | international | all]
@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 import { BudgetExceededError, getBudgetStatus } from "../lib/budget";
 import { collectEvents, describeTarget, type CollectTarget } from "../lib/collector";
 import { GENRE_KEYS, isGenreKey, isScopeKey, SCOPES, type GenreKey, type ScopeKey } from "../lib/genres";
+import { pickJobTargets } from "../lib/jobs";
 import { pickScheduledTargets } from "../lib/schedule";
 import { getSettings } from "../lib/settings";
 
@@ -54,7 +55,13 @@ async function main() {
     console.log(
       `今日の実行枠: ${budget.allowedScheduledRunsToday}回（設定 ${settings.runsPerDay}回/日、予算による上限で調整）`,
     );
-    targets = await pickScheduledTargets(settings, budget.allowedScheduledRunsToday);
+    // 収集指示 first (oldest job first), then the regular genre sweep with the remaining slots.
+    const jobTargets = await pickJobTargets(budget.allowedScheduledRunsToday);
+    if (jobTargets.length) console.log(`収集指示: ${jobTargets.length}件`);
+    targets = [
+      ...jobTargets,
+      ...(await pickScheduledTargets(settings, budget.allowedScheduledRunsToday - jobTargets.length)),
+    ];
   } else {
     trigger = "manual";
     if (!values.year) throw new Error("--year か --scheduled を指定してください。");
