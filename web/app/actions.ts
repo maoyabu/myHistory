@@ -7,7 +7,7 @@ import { collectEvents, describeTarget, type CollectTarget } from "@/lib/collect
 import { db } from "@/lib/db";
 import { GENRE_KEYS, isGenreKey, isScopeKey, isStatusKey, SCOPES, type GenreKey, type ScopeKey } from "@/lib/genres";
 import { canDispatch, dispatchWorkflow } from "@/lib/github";
-import { getJob, getJobProgress, jobTarget, parseJobInput } from "@/lib/jobs";
+import { getJob, getJobProgress, jobTarget, parseJobInput, runningJobIds, updateJob } from "@/lib/jobs";
 import { getSettings, isModelKey, saveCreditBalance, saveSettings } from "@/lib/settings";
 
 const COLLECT_WORKFLOW = "collect-world-events.yml";
@@ -308,6 +308,23 @@ export async function createJob(formData: FormData) {
   jobsRedirect("message", message);
 }
 
+export async function saveJobEdit(formData: FormData) {
+  const id = String(formData.get("id") ?? "");
+  let message: string;
+  try {
+    const input = parseJobInput(jobFormValues(formData));
+    const job = await updateJob(id, input);
+    message =
+      job.status === "completed"
+        ? `収集指示「${job.title}」を更新しました。指定した範囲はすべて収集済みのため「完了」になっています。`
+        : `収集指示「${job.title}」を更新しました。収集済みの年はそのままで、残りの年を新しい順に実行します。`;
+  } catch (error) {
+    jobsRedirect("error", error instanceof Error ? error.message : String(error));
+  }
+  revalidatePath("/jobs");
+  jobsRedirect("message", message);
+}
+
 export async function setJobStatus(formData: FormData) {
   const id = String(formData.get("id") ?? "");
   const status = String(formData.get("status") ?? "");
@@ -335,6 +352,10 @@ export async function deleteJob(formData: FormData) {
 export async function runJobOnce(formData: FormData) {
   const job = await getJob(String(formData.get("id") ?? ""));
   if (!job) jobsRedirect("error", "収集指示が見つかりません。");
+  // Never run the same job twice at once (a manual run, or the scheduled run on GitHub Actions).
+  if ((await runningJobIds([job.id])).has(job.id)) {
+    jobsRedirect("error", `収集指示「${job.title}」は今収集中です。終わってからもう一度押してください。`);
+  }
   const next = (await getJobProgress([job])).get(job.id)?.remaining[0];
   if (!next) jobsRedirect("message", "この収集指示はすべて完了しています。");
   const target = jobTarget(job, next.year, next.scope);

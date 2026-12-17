@@ -94,7 +94,10 @@ export async function getJobProgress(jobs: CollectionJob[]): Promise<Map<string,
 export async function pickJobTargets(count: number): Promise<CollectTarget[]> {
   if (count <= 0) return [];
   // Before the collection_jobs table exists (schema.sql not applied yet) there are simply no jobs.
-  const jobs = (await listJobs().catch(() => [] as CollectionJob[])).filter((j) => j.status === "active");
+  const active = (await listJobs().catch(() => [] as CollectionJob[])).filter((j) => j.status === "active");
+  // Skip a job that is being collected right now (e.g. "今すぐ1回実行"), so no year runs twice.
+  const running = await runningJobIds(active.map((j) => j.id));
+  const jobs = active.filter((j) => !running.has(j.id));
   const progress = await getJobProgress(jobs);
   const targets: CollectTarget[] = [];
   for (const job of jobs) {
@@ -215,4 +218,43 @@ export function parseJobInput(raw: {
     genres: [...new Set(genres)],
     max_events_per_year: maxEvents,
   };
+}
+
+/** A run left in "running" longer than this (e.g. a crashed process) no longer blocks the job. */
+const RUNNING_STALE_MS = 15 * 60 * 1000;
+
+/** Ids of jobs with a collection in progress right now (manual "今すぐ1回実行" or the scheduled run). */
+export async function runningJobIds(jobIds: string[]): Promise<Set<string>> {
+  if (jobIds.length === 0) return new Set();
+  const { data } = await db()
+    .from("collection_runs")
+    .select("job_id")
+    .in("job_id", jobIds)
+    .eq("status", "running")
+    .gte("started_at", new Date(Date.now() - RUNNING_STALE_MS).toISOString());
+  return new Set((data ?? []).map((r: { job_id: string }) => r.job_id));
+}
+
+/**
+ * Applies edits to a job. Years already collected are not collected again; a completed job whose
+ * range was widened becomes active again, and a job whose remaining years were all removed completes.
+ */
+export async function updateJob(id: string, input: JobInput): Promise<CollectionJob> {
+  const job = await getJob(id);
+  if (!job) throw new Error("収集指示が見つかりません。");
+  const edited: CollectionJob = { ...job, ...input };
+  const remaining = (await getJobProgress([edited])).get(id)?.remaining.length ?? 0;
+  const now = new Date().toISOString();
+  const status: JobStatus = remaining === 0 ? "completed" : job.status === "completed" ? "active" : job.status;
+  const { error } = await db()
+    .from("collection_jobs")
+    .update({
+      ...input,
+      status,
+      completed_at: status === "completed" ? (job.completed_at ?? now) : null,
+      updated_at: now,
+    })
+    .eq("id", id);
+  if (error) throw new Error(error.message);
+  return { ...edited, status };
 }

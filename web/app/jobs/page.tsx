@@ -1,12 +1,15 @@
-import { createJob, deleteJob, runJobOnce, setJobStatus } from "../actions";
+import { createJob, deleteJob, runJobOnce, saveJobEdit, setJobStatus } from "../actions";
+import { RunOnceButton } from "./RunOnceButton";
 import { GENRES, SCOPES, scopeName } from "@/lib/genres";
 import {
   estimateJob,
+  getJob,
   getJobProgress,
   JOB_STATUS_NAMES,
   jobUnits,
   listJobs,
   parseJobInput,
+  runningJobIds,
   type CollectionJob,
   type JobEstimate,
   type JobInput,
@@ -46,7 +49,12 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
   const currentYear = new Date().getFullYear();
 
   // Estimate preview (the form is submitted with GET first; nothing is saved yet).
-  let preview: { input: JobInput; estimate: JobEstimate } | null = null;
+  // 編集 (?edit=id) changes a job; コピーして新規 (?copy=id) starts a new form from a job's values.
+  const editJob = one(params.edit) ? await getJob(one(params.edit)) : null;
+  const copyJob = !editJob && one(params.copy) ? await getJob(one(params.copy)) : null;
+  const sourceJob = editJob ?? copyJob;
+
+  let preview: { input: JobInput; estimate: JobEstimate; alreadyDone: number } | null = null;
   let previewError = "";
   if (one(params.preview)) {
     try {
@@ -59,7 +67,18 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
         genres: many(params.genres),
         maxEvents: one(params.maxEvents),
       });
-      preview = { input, estimate: await estimateJob(settings, jobUnits(input).length) };
+      if (editJob) {
+        // Years already collected for this job are kept; only the rest is estimated.
+        const p = (await getJobProgress([{ ...editJob, ...input }])).get(editJob.id);
+        const remaining = p?.remaining.length ?? jobUnits(input).length;
+        preview = {
+          input,
+          estimate: await estimateJob(settings, remaining, { excludeJobId: editJob.id, createdBefore: editJob.created_at }),
+          alreadyDone: (p?.totalUnits ?? 0) - remaining,
+        };
+      } else {
+        preview = { input, estimate: await estimateJob(settings, jobUnits(input).length), alreadyDone: 0 };
+      }
     } catch (e) {
       previewError = e instanceof Error ? e.message : String(e);
     }
@@ -73,21 +92,32 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
     tableMissing = true;
   }
   const progress = await getJobProgress(jobs);
+  const running = await runningJobIds(jobs.filter((j) => j.status !== "completed").map((j) => j.id));
   const estimates = new Map<string, JobEstimate>();
   for (const job of jobs.filter((j) => j.status === "active")) {
     const remaining = progress.get(job.id)?.remaining.length ?? 0;
     estimates.set(job.id, await estimateJob(settings, remaining, { excludeJobId: job.id, createdBefore: job.created_at }));
   }
 
-  const form = {
-    title: one(params.title),
-    instruction: one(params.instruction),
-    fromYear: one(params.fromYear) || "1960",
-    toYear: one(params.toYear) || String(currentYear),
-    scopes: params.preview ? many(params.scopes) : ["domestic"],
-    genres: many(params.genres),
-    maxEvents: one(params.maxEvents) || "10",
-  };
+  const form = one(params.preview) || !sourceJob
+    ? {
+        title: one(params.title),
+        instruction: one(params.instruction),
+        fromYear: one(params.fromYear) || "1960",
+        toYear: one(params.toYear) || String(currentYear),
+        scopes: one(params.preview) ? many(params.scopes) : ["domestic"],
+        genres: many(params.genres),
+        maxEvents: one(params.maxEvents) || "10",
+      }
+    : {
+        title: copyJob ? `${sourceJob.title}（コピー）` : sourceJob.title,
+        instruction: sourceJob.instruction,
+        fromYear: String(sourceJob.from_year),
+        toYear: String(sourceJob.to_year),
+        scopes: sourceJob.scopes as string[],
+        genres: sourceJob.genres as string[],
+        maxEvents: String(sourceJob.max_events_per_year),
+      };
 
   return (
     <>
@@ -105,9 +135,21 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
         実行中の指示は通常のジャンル別の収集より優先され、月額予算は常に守られます。
       </p>
 
-      <form method="get" className="card">
+      <form method="get" className="card" id="form" action="/jobs#preview">
         <input type="hidden" name="preview" value="1" />
-        <h2 style={{ marginTop: 0 }}>新しい指示</h2>
+        {editJob && <input type="hidden" name="edit" value={editJob.id} />}
+        <h2 style={{ marginTop: 0 }}>
+          {editJob ? `指示を編集: ${editJob.title}` : copyJob ? `新しい指示（「${copyJob.title}」からコピー）` : "新しい指示"}
+          {sourceJob && (
+            <a href="/jobs" style={{ fontSize: 14, fontWeight: "normal", marginLeft: 12 }}>やめる</a>
+          )}
+        </h2>
+        {editJob && (
+          <p className="muted" style={{ marginTop: 0 }}>
+            収集済みの年はそのまま残り、もう一度は収集しません。範囲を広げると、増えた年が新しい順に追加で実行されます。
+            指示文を変えた場合も、変更後の内容が使われるのはこれから収集する年だけです。
+          </p>
+        )}
         <label className="field">
           <span>指示文（何を集めるか）</span>
           <textarea
@@ -168,14 +210,18 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
       {previewError && <div className="notice error">{previewError}</div>}
 
       {preview && (
-        <form action={createJob} className="card" style={{ borderColor: "var(--accent)" }}>
-          <h2 style={{ marginTop: 0 }}>見積もり: {preview.input.title}</h2>
+        <form action={editJob ? saveJobEdit : createJob} className="card" id="preview" style={{ borderColor: "var(--accent)" }}>
+          {editJob && <input type="hidden" name="id" value={editJob.id} />}
+          <h2 style={{ marginTop: 0 }}>{editJob ? "変更後の見積もり" : "見積もり"}: {preview.input.title}</h2>
           <p style={{ whiteSpace: "pre-wrap", marginTop: 0 }}>{preview.input.instruction}</p>
           <div className="stats" style={{ flexWrap: "wrap" }}>
             <span>
               範囲: <strong>{preview.input.from_year}〜{preview.input.to_year}年</strong>（{preview.input.scopes.map(scopeName).join("・")}）
             </span>
-            <span>収集回数: <strong>{preview.estimate.units}回</strong></span>
+            <span>
+              {editJob ? "残りの収集回数" : "収集回数"}: <strong>{preview.estimate.units}回</strong>
+              {preview.alreadyDone > 0 && <span className="muted">（収集済み {preview.alreadyDone}回はそのまま）</span>}
+            </span>
             <span>
               費用の見込み: <strong>約{yen(preview.estimate.costUSD)}</strong>
               <span className="muted">（1回 約{yen(preview.estimate.perRunUSD)}・月額予算の{Math.round(preview.estimate.budgetShare * 100)}%）</span>
@@ -200,7 +246,7 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
           <input type="hidden" name="maxEvents" value={preview.input.max_events_per_year} />
           {preview.input.scopes.map((s) => <input key={s} type="hidden" name="scopes" value={s} />)}
           {preview.input.genres.map((g) => <input key={g} type="hidden" name="genres" value={g} />)}
-          <button type="submit" className="primary">この内容で登録して開始</button>
+          <button type="submit" className="primary">{editJob ? "この内容で更新" : "この内容で登録して開始"}</button>
         </form>
       )}
 
@@ -214,7 +260,7 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
               <th>指示</th>
               <th style={{ width: 200 }}>進み具合</th>
               <th style={{ width: 220 }}>残り</th>
-              <th style={{ width: 230 }}>操作</th>
+              <th style={{ width: 300 }}>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -238,8 +284,12 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
                         <div>
                           {p.doneUnits} / {p.totalUnits}回（出来事 {p.insertedEvents}件）
                         </div>
-                        {p.remaining[0] && job.status !== "completed" && (
-                          <div className="muted">次: {p.remaining[0].year}年 {scopeName(p.remaining[0].scope)}</div>
+                        {running.has(job.id) ? (
+                          <div><strong>収集中…</strong></div>
+                        ) : (
+                          p.remaining[0] && job.status !== "completed" && (
+                            <div className="muted">次: {p.remaining[0].year}年 {scopeName(p.remaining[0].scope)}</div>
+                          )
                         )}
                       </>
                     )}
@@ -261,7 +311,14 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
                       {job.status !== "completed" && (
                         <form action={runJobOnce}>
                           <input type="hidden" name="id" value={job.id} />
-                          <button type="submit" title="次の1回（1年分）を今すぐ実行して、結果を確かめます">今すぐ1回実行</button>
+                          <RunOnceButton
+                            disabled={running.has(job.id)}
+                            title={
+                              running.has(job.id)
+                                ? "この指示は今収集中です。終わってから押せるようになります（ページを再読み込みしてください）"
+                                : "次の1回（1年分）を今すぐ実行して、結果を確かめます"
+                            }
+                          />
                         </form>
                       )}
                       {job.status === "active" && (
@@ -278,6 +335,8 @@ export default async function JobsPage({ searchParams }: { searchParams: Promise
                           <button type="submit" className="ok">再開</button>
                         </form>
                       )}
+                      <a className="button" href={`/jobs?edit=${job.id}#form`}>編集</a>
+                      <a className="button" href={`/jobs?copy=${job.id}#form`}>コピーして新規</a>
                       <form action={deleteJob}>
                         <input type="hidden" name="id" value={job.id} />
                         <button type="submit" className="danger">削除</button>
